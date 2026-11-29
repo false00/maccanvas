@@ -207,18 +207,24 @@ fn clipboard_command(app: &App, state: &State, action: ClipboardAction) -> Resul
 }
 
 fn request_clipboard(app: &App, state: &mut State, action: ClipboardAction) -> Result<()> {
-    state.release()?;
     if app.get_files_connected() {
+        state.release()?;
         clipboard_command(app, state, action)?;
         if !app.get_modal_open() {
             app.invoke_focus_canvas();
         }
     } else {
-        prepare_ssh(app, state)?;
+        open_ssh_clipboard(app, state)?;
         state.files.pending_clipboard = Some(action);
-        app.set_files_open(false);
-        app.set_clipboard_open(true);
     }
+    Ok(())
+}
+
+fn open_ssh_clipboard(app: &App, state: &mut State) -> Result<()> {
+    prepare_ssh(app, state)?;
+    app.set_files_open(false);
+    app.set_ssh_clipboard_selected(true);
+    app.set_clipboard_open(true);
     Ok(())
 }
 
@@ -248,21 +254,37 @@ pub(super) fn wire(app: &App, state: Rc<RefCell<State>>) {
         let Some(app) = weak.upgrade() else {
             return;
         };
-        if let Err(error) = prepare_ssh(&app, &mut clipboard.borrow_mut()) {
-            fail(&app, error);
+        if let Err(error) = clipboard.borrow_mut().release() {
+            super::notify(&app, error);
         }
         app.set_files_open(false);
+        app.set_ssh_clipboard_selected(false);
         app.set_clipboard_open(true);
+    });
+    let weak = app.as_weak();
+    let ssh_clipboard = state.clone();
+    app.on_open_ssh_clipboard(move || {
+        if let Some(app) = weak.upgrade()
+            && let Err(error) = open_ssh_clipboard(&app, &mut ssh_clipboard.borrow_mut())
+        {
+            super::notify(&app, error);
+        }
     });
     let weak = app.as_weak();
     let clipboard_closing = state.clone();
     app.on_close_clipboard(move || {
         if let Some(app) = weak.upgrade() {
-            clipboard_closing.borrow_mut().files.pending_clipboard = None;
-            if app.get_files_connecting() || app.get_files_key_pending() {
-                clipboard_closing.borrow_mut().files.stop(&app);
+            {
+                let mut state = clipboard_closing.borrow_mut();
+                state.files.pending_clipboard = None;
+                if app.get_clipboard_over_ssh()
+                    && (app.get_files_connecting() || app.get_files_key_pending())
+                {
+                    state.files.stop(&app);
+                }
             }
             app.set_clipboard_open(false);
+            app.set_ssh_clipboard_selected(false);
             if app.get_connected() {
                 app.invoke_focus_canvas();
             }
@@ -552,7 +574,7 @@ pub(super) fn tick(app: &App, state: &mut State) -> Result<()> {
                 app.set_files_connecting(false);
                 app.set_files_busy(true);
                 app.set_files_status("SSH host verified. Reading your Mac folder...".into());
-                if app.get_clipboard_open() {
+                if app.get_clipboard_open() && state.files.pending_clipboard.is_some() {
                     app.set_clipboard_open(false);
                     app.invoke_focus_canvas();
                 }
