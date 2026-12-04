@@ -4,6 +4,7 @@ import { AboutOverlay } from "about.slint";
 import { ClipboardOverlay, HighPerformanceClipboardOverlay } from "clipboard.slint";
 import { AudioOverlay } from "audio.slint";
 import { FilesOverlay, FileRow } from "files.slint";
+import { ReleaseNotesOverlay } from "release_notes.slint";
 
 export struct Machine { name: string, detail: string, saved: bool }
 export struct TrafficBar { download: float, upload: float }
@@ -122,7 +123,7 @@ export component App inherits Window {
     in property <string> files-error;
     in property <string> files-progress-label;
     in property <float> files-progress;
-    out property <bool> modal-open: quality-open || help-open || about-open || clipboard-open || files-open || audio-open || update-installing;
+    out property <bool> modal-open: quality-open || help-open || about-open || clipboard-open || files-open || audio-open || update-installing || update-notes-open;
     out property <bool> canvas-focused: remote-focus.has-focus;
     in property <bool> update-checking: false;
     in property <bool> update-available: false;
@@ -131,6 +132,9 @@ export component App inherits Window {
     in property <bool> update-banner: false;
     in property <string> update-status: "Checking for updates on launch...";
     in property <string> update-version;
+    in property <styled-text> update-notes;
+    in property <string> update-notes-text;
+    in-out property <bool> update-notes-open: false;
     in property <float> update-progress;
     in property <string> status: "Ready to connect";
     in-out property <string> error-text;
@@ -734,7 +738,12 @@ export component App inherits Window {
                 color: root.muted; wrap: word-wrap; font-size: 12px;
             }
             HorizontalLayout {
+                spacing: 8px;
                 Button { text: "Later"; clicked => { root.dismiss-update(); } }
+                if root.update-available && root.update-notes-text != "" : Button {
+                    text: "What's new";
+                    clicked => { root.update-notes-open = true; root.release-input(); }
+                }
                 Rectangle { background: transparent; horizontal-stretch: 1; }
                 Button {
                     text: root.update-restart-required ? "Restart needed" : (root.update-available ? "Update & restart" : "Retry");
@@ -743,6 +752,17 @@ export component App inherits Window {
                 }
             }
         }
+    }
+    if root.update-notes-open && root.update-available && !root.update-installing : ReleaseNotesOverlay {
+        version: root.update-version;
+        notes: root.update-notes;
+        notes-text: root.update-notes-text;
+        hint: root.connected || root.connecting ? "Disconnect when you're ready to install and restart. Your saved Macs and logins will stay." : "";
+        can-install: !root.update-checking && !root.connected && !root.connecting && !root.update-restart-required;
+        close => { root.update-notes-open = false; }
+        later => { root.update-notes-open = false; root.dismiss-update(); }
+        install => { root.update-notes-open = false; root.install-update(); }
+        open-release => { root.about-link(2); }
     }
     if root.update-installing : Rectangle {
         background: #00000066;

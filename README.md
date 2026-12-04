@@ -42,7 +42,8 @@ on launch, including after an in-app update. Use `-NoShortcut` to skip both.
 Prefer portable? Download `MacCanvas-windows-x64.exe`
 from [Releases](https://github.com/false00/maccanvas/releases/latest) and run it.
 
-When a newer version is available, choose **Update & restart** or **Later**.
+When a newer version is available, choose **What's new** to read its release
+notes, then **Update & restart** or **Later**.
 Disconnect first if a Mac session is active. The app verifies the download and
 updates its own executable without changing saved Macs or credentials.
 Its folder must be writable. **Check updates** in the sidebar retries the check;

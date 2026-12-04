@@ -1130,6 +1130,12 @@ fn tick_audio(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     Ok(())
 }
 
+fn release_notes(release: &updates::Release) -> slint::StyledText {
+    slint::StyledText::from_markdown(&updates::notes_markdown(&release.notes)).unwrap_or_else(
+        |_| slint::StyledText::from_plain_text(&updates::notes_text(&release.notes)),
+    )
+}
+
 fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     loop {
         let event = state.borrow().updater.event()?;
@@ -1143,6 +1149,8 @@ fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
                     Ok(Some(release)) => {
                         app.set_update_available(true);
                         app.set_update_version(release.version.to_string().into());
+                        app.set_update_notes(release_notes(&release));
+                        app.set_update_notes_text(updates::notes_text(&release.notes).into());
                         app.set_update_status("A new version is available. The download will be verified before installation. Saved Macs and logins stay.".into());
                         app.set_update_banner(true);
                         state.updater.release = Some(release);
@@ -1150,6 +1158,9 @@ fn tick_updates(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
                     Ok(None) => {
                         state.updater.release = None;
                         app.set_update_available(false);
+                        app.set_update_notes(slint::StyledText::default());
+                        app.set_update_notes_text("".into());
+                        app.set_update_notes_open(false);
                         app.set_update_banner(false);
                         app.set_update_status(
                             format!("You're up to date ({}).", maccanvas::VERSION).into(),
