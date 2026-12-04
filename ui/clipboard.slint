@@ -127,14 +127,16 @@ export component HighPerformanceClipboardOverlay inherits Rectangle {
                 }
                 CheckBox { text: "Share clipboard with Mac"; checked <=> root.shared; toggled => { root.changed(); } }
                 Text {
-                    text: root.ctrl-as-command
+                    text: !root.shared
+                        ? "Off for all your Macs. Windows and the Mac keep separate clipboards."
+                        : root.ctrl-as-command
                         ? "Copy and paste with Ctrl+C and Ctrl+V. Text, links, images, and rich text work both ways."
                         : "Mac copies reach Windows automatically. To paste from Windows, use the button below.";
                     color: GlassTheme.muted;
                     wrap: word-wrap;
                 }
                 // Ctrl+V only sends the Windows clipboard when Ctrl acts as Command.
-                if !root.ctrl-as-command : Button { text: "Paste Windows clipboard"; enabled: root.shared; clicked => { root.paste-text(); } }
+                if root.shared && !root.ctrl-as-command : Button { text: "Paste Windows clipboard"; clicked => { root.paste-text(); } }
             }
         }
     }

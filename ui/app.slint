@@ -278,7 +278,7 @@ export component App inherits Window {
                 Button { text: "Quality"; icon: @image-url("../assets/tune.svg"); accessible-label: "Stream quality"; clicked => { root.quality-open = true; root.release-input(); } }
                 Button { icon: @image-url("../assets/audio.svg"); accessible-label: "Audio playback"; quiet: root.audio-muted; clicked => { root.audio-open = true; root.release-input(); } }
                 if root.hevc-active : Button {
-                    text: "Clipboard"; icon: @image-url("../assets/clipboard.svg");
+                    text: root.clipboard-shared ? "Clipboard: On" : "Clipboard: Off"; icon: @image-url("../assets/clipboard.svg");
                     enabled: root.connected;
                     clicked => { root.open-clipboard(); }
                 }

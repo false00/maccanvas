@@ -5,12 +5,18 @@ and drop in High Performance mode. The **Files** browser uses SSH/SFTP.
 
 ## High Performance clipboard
 
-In an HEVC session, enable **Share clipboard with Mac** in **Clipboard** to
-share Unicode text, web URLs, PNG images, and RTF over the encrypted Apple Screen
-Sharing connection. Copy in the Mac window and paste in Windows as usual.
-Ctrl+V in the connected viewer sends the Windows clipboard before forwarding the paste to
-the Mac when **Ctrl shortcuts act as Command** is enabled. When it is off, the
-**Clipboard** panel shows **Paste Windows clipboard** instead.
+HEVC sessions share Unicode text, web URLs, PNG images, and RTF over the
+encrypted Apple Screen Sharing connection by default. Copy in the Mac window and
+paste in Windows as usual. Ctrl+V in the connected viewer sends the Windows
+clipboard before forwarding the paste to the Mac when **Ctrl shortcuts act as
+Command** is enabled. When it is off, the **Clipboard** panel shows **Paste
+Windows clipboard** instead. Windows clipboard data leaves the PC only when you
+paste into the Mac; Mac copies are applied to the Windows clipboard while the
+viewer is the active window.
+
+The toolbar shows **Clipboard: On** or **Clipboard: Off**. Clear **Share
+clipboard with Mac** in that panel to keep the clipboards separate. The choice
+applies to every Mac and is remembered.
 
 Windows bitmap clipboard images and Mac TIFF clipboard images can be converted
 to PNG. Mac TIFF images must be uncompressed or use LZW, Deflate, or PackBits
