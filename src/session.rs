@@ -16,6 +16,7 @@ use crate::{
     credentials::{self, AuditedConsent, AuditedVault, CredentialSource, CredentialStore},
     error::{Error, Result},
     framebuffer::Framebuffer,
+    geometry::Extent,
     input::Command,
     profiles::Profile,
     protocol::{self, Decoder, Message},
@@ -33,7 +34,14 @@ const STARTUP_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(4),
 ];
 
-pub type Frames = Arc<Mutex<Option<Arc<Framebuffer>>>>;
+#[derive(Clone)]
+pub struct SoftwareFrame {
+    pub image: Arc<Framebuffer>,
+    pub source: Extent,
+    pub assembled_at: Option<Instant>,
+}
+
+pub type Frames = Arc<Mutex<Option<SoftwareFrame>>>;
 
 pub enum Event {
     Retrying {
@@ -269,7 +277,8 @@ impl Session {
             && self.requires_reconnect(settings)
         {
             return Err(Error::Configuration(
-                "Changing transports, HEVC presets or the HEVC bitrate ceiling requires restarting the stream".into(),
+                "Changing the transport or HEVC connection settings requires restarting the stream"
+                    .into(),
             ));
         }
         self.post(WriterCommand::Input(command))
@@ -697,7 +706,11 @@ fn run(
                         Ok(latest) => latest,
                         Err(_) => break Err(Error::Display("Frame queue is unavailable".into())),
                     };
-                    *latest = Some(Arc::new(decoder.frame.clone()));
+                    *latest = Some(SoftwareFrame {
+                        image: Arc::new(decoder.frame.clone()),
+                        source: decoder.frame.size,
+                        assembled_at: None,
+                    });
                 }
                 if refresh
                     .send(WriterCommand::Complete {
