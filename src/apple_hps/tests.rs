@@ -702,6 +702,21 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize, test_fil
     assert!(!log.contains("Styled clipboard fixture"));
     assert!(log.contains("media.audio.codec.process.closed"));
     assert!(!log.contains("FixtureOnly"));
+    if test_files {
+        use sha2::{Digest, Sha256};
+        let receipts: Vec<_> = log
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| record["event_name"] == "file.transfer.completed")
+            .map(|record| record["attributes"]["file.hash.sha256"].to_string())
+            .collect();
+        assert_eq!(
+            receipts,
+            [DROP_FILE, FETCH_FILE].map(|contents| format!("\"{:x}\"", Sha256::digest(contents)))
+        );
+        assert!(log.contains("file.transfer.requested"));
+        assert!(log.contains("file.temporary.created"));
+    }
     crate::audit::verify(&[audit.audit().path()]).unwrap();
 }
 

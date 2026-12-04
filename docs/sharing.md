@@ -13,9 +13,11 @@ the Mac when **Ctrl shortcuts act as Command** is enabled. You can also share,
 pause, copy, or paste from the **Clipboard** toolbar panel.
 
 Windows bitmap clipboard images and Mac TIFF clipboard images can be converted
-to PNG. Images are limited to 16 megapixels and 6 MiB as PNG. Plain text and
-RTF each have a 1 MiB limit. The destination app chooses which clipboard format
-to use. SFTP file transfers are available from **Files**.
+to PNG. Mac TIFF images must be uncompressed or use LZW, Deflate, or PackBits
+compression. Images are limited to 16 megapixels and 6 MiB as PNG. Plain text
+and RTF each have a 1 MiB limit. RTF that embeds or links objects is not
+shared; its plain text and images still are. The destination app chooses which
+clipboard format to use. SFTP file transfers are available from **Files**.
 
 ## High Performance file transfers
 
@@ -27,6 +29,10 @@ to use. SFTP file transfers are available from **Files**.
 
 Transfers use the encrypted Screen Sharing connection. They support one
 regular file up to 1 GiB per transfer. SSH and a Mac helper are unnecessary.
+Mac file names containing text-direction control characters are refused.
+The [security log](security-logging.md) records each transfer's paths, size,
+outcome, and SHA-256 receipt. Explorer chooses a download's final folder, so
+its receipt records the staged temporary file instead.
 
 ## Standard VNC clipboard
 

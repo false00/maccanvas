@@ -9,10 +9,12 @@ use std::{
 };
 
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use url::Url;
 
-use crate::drag_out::ExportRequest;
+use crate::{audit::Level, drag_out::ExportRequest};
 
 use super::archive::{self, append_bytes};
 
@@ -67,6 +69,8 @@ pub(super) struct Transfer {
     left_held: bool,
     remote_drag: Option<String>,
     pub drag_changed: Option<Option<String>>,
+    /// Transfer receipts for the session's audit log, drained by the client.
+    pub audit: Vec<(&'static str, Level, Value)>,
 }
 
 enum Phase {
@@ -80,6 +84,7 @@ enum Phase {
     },
     Confirming {
         id: u32,
+        upload: Upload,
     },
     Requested {
         request: ExportRequest,
@@ -97,20 +102,26 @@ enum Phase {
 
 struct Upload {
     file: File,
+    source: String,
     name: String,
+    destination: Option<String>,
     total: u64,
     remaining: u64,
+    digest: Sha256,
 }
 
 struct Download {
     request: ExportRequest,
+    path: String,
     item: Option<DownloadItem>,
     inflater: Decompress,
 }
 
 struct DownloadItem {
     temporary: NamedTempFile,
+    size: u64,
     remaining: u64,
+    digest: Sha256,
 }
 
 impl Transfer {
@@ -123,6 +134,7 @@ impl Transfer {
             left_held: false,
             remote_drag: None,
             drag_changed: None,
+            audit: Vec::new(),
         }
     }
 
@@ -138,11 +150,14 @@ impl Transfer {
             let upload = Upload::open(path)?;
             let id = rand::random::<u32>().max(1);
             let offer = drag_offer(id, &upload.name)?;
+            let attributes = upload.attributes();
             self.set_phase(Phase::Offered { id, upload }, OFFER_TIMEOUT);
-            Ok(offer)
+            Ok((offer, attributes))
         })();
         match result {
-            Ok(offer) => {
+            Ok((offer, attributes)) => {
+                self.audit
+                    .push(("file.transfer.requested", Level::Info, attributes));
                 self.status = Some("Waiting for the Mac to accept the file…".into());
                 Some(offer)
             }
@@ -239,7 +254,10 @@ impl Transfer {
         };
         let id = *id;
         if upload.remaining == 0 {
-            self.set_phase(Phase::Confirming { id }, TRANSFER_TIMEOUT);
+            let Some(Phase::Sending { upload, .. }) = self.phase.take() else {
+                unreachable!("checked the active upload above");
+            };
+            self.set_phase(Phase::Confirming { id, upload }, TRANSFER_TIMEOUT);
             return vec![copy(END, id, &[])];
         }
         match upload.chunk() {
@@ -271,9 +289,10 @@ impl Transfer {
         if !valid_remote_path(path) {
             return self.fail("The Mac returned an invalid destination.");
         }
-        let Some(Phase::Offered { upload, .. }) = self.phase.take() else {
+        let Some(Phase::Offered { mut upload, .. }) = self.phase.take() else {
             unreachable!("the upload offer was just matched");
         };
+        upload.destination = Some(String::from_utf8_lossy(path).into_owned());
         let mut summary = vec![0; 8];
         for value in [upload.total, upload.total, 1, 1, 0] {
             summary.extend_from_slice(&value.to_be_bytes());
@@ -322,17 +341,18 @@ impl Transfer {
 
     fn start_download(&mut self, request: ExportRequest, path: &str) -> Vec<Vec<u8>> {
         let id = rand::random::<u32>().max(1);
-        self.set_phase(
-            Phase::Receiving {
-                id,
-                download: Download {
-                    request,
-                    item: None,
-                    inflater: Decompress::new(true),
-                },
-            },
-            TRANSFER_TIMEOUT,
-        );
+        let download = Download {
+            request,
+            path: path.into(),
+            item: None,
+            inflater: Decompress::new(true),
+        };
+        self.audit.push((
+            "file.transfer.requested",
+            Level::Info,
+            download.attributes(),
+        ));
+        self.set_phase(Phase::Receiving { id, download }, TRANSFER_TIMEOUT);
         self.status = Some("Receiving file from the Mac…".into());
         vec![start(START_DOWNLOAD, id, path.as_bytes())]
     }
@@ -342,11 +362,20 @@ impl Transfer {
         let session = be32(packet, 10).expect("validated copy header");
         let body = &packet[14..];
         match self.phase.as_mut() {
-            Some(Phase::Sending { id, .. } | Phase::Confirming { id }) if *id == session => {
+            Some(Phase::Sending { id, .. } | Phase::Confirming { id, .. }) if *id == session => {
                 if command == COMPLETE {
                     let status = be16(body, 0).map(|value| value as i16);
                     if status == Some(0) && matches!(self.phase, Some(Phase::Confirming { .. })) {
-                        self.phase = None;
+                        let Some(Phase::Confirming { upload, .. }) = self.phase.take() else {
+                            unreachable!("the upload confirmation was just matched");
+                        };
+                        let mut attributes = upload.attributes();
+                        attributes["file.destination.directory"] = json!(upload.destination);
+                        attributes["file.hash.sha256"] =
+                            json!(format!("{:x}", upload.digest.finalize()));
+                        attributes["event.outcome"] = json!("success");
+                        self.audit
+                            .push(("file.transfer.completed", Level::Info, attributes));
                         self.status = Some("File sent to the Mac.".into());
                     } else {
                         return self.fail(&format!(
@@ -364,10 +393,32 @@ impl Transfer {
                         let Some(Phase::Receiving { download, .. }) = self.phase.take() else {
                             unreachable!("download just received its final item");
                         };
+                        let mut attributes = download.attributes();
+                        attributes["file.path"] = json!(item.temporary.path().to_string_lossy());
+                        attributes["file.size"] = json!(item.size);
+                        attributes["file.hash.sha256"] =
+                            json!(format!("{:x}", item.digest.finalize()));
+                        attributes["event.outcome"] = json!("success");
+                        self.audit
+                            .push(("file.transfer.completed", Level::Info, attributes));
                         download.request.complete(item.temporary);
                         self.status = Some("File ready for Explorer.".into());
                     }
-                    Ok(None) => self.deadline = Instant::now() + TRANSFER_TIMEOUT,
+                    Ok(None) => {
+                        self.deadline = Instant::now() + TRANSFER_TIMEOUT;
+                        if command == ITEM
+                            && let Some(item) = &download.item
+                        {
+                            self.audit.push((
+                                "file.temporary.created",
+                                Level::Info,
+                                json!({
+                                    "file.path":item.temporary.path().to_string_lossy(),
+                                    "file.transfer.direction":"download",
+                                }),
+                            ));
+                        }
+                    }
                     Err(error) => {
                         return self.fail(&format!("Could not download the file. {error}"));
                     }
@@ -380,14 +431,30 @@ impl Transfer {
 
     fn fail(&mut self, message: &str) -> Vec<Vec<u8>> {
         self.status = Some(message.into());
-        match self.phase.take() {
-            Some(
-                Phase::Sending { id, .. } | Phase::Confirming { id } | Phase::Receiving { id, .. },
-            ) => {
-                vec![copy(STOP, id, &[])]
+        let (id, mut attributes, cancelled) = match self.phase.take() {
+            Some(Phase::Offered { upload, .. }) => (None, upload.attributes(), false),
+            Some(Phase::Sending { id, upload } | Phase::Confirming { id, upload }) => {
+                (Some(id), upload.attributes(), false)
             }
-            _ => Vec::new(),
-        }
+            Some(Phase::Receiving { id, download }) => (
+                Some(id),
+                download.attributes(),
+                download.request.is_cancelled(),
+            ),
+            // Nothing was requested from the Mac before Explorer asked for the file.
+            _ => return Vec::new(),
+        };
+        let (name, level) = if cancelled {
+            attributes["event.outcome"] = json!("cancelled");
+            ("file.transfer.cancelled", Level::Info)
+        } else {
+            attributes["event.outcome"] = json!("failure");
+            attributes["error.type"] = json!("file_transfer");
+            attributes["error.message"] = json!(message);
+            ("file.transfer.failed", Level::Error)
+        };
+        self.audit.push((name, level, attributes));
+        id.map(|id| vec![copy(STOP, id, &[])]).unwrap_or_default()
     }
 }
 
@@ -429,9 +496,20 @@ impl Upload {
         }
         Ok(Self {
             file,
+            source: path.to_string_lossy().into_owned(),
             name: name.into(),
+            destination: None,
             total,
             remaining: total,
+            digest: Sha256::new(),
+        })
+    }
+
+    fn attributes(&self) -> Value {
+        json!({
+            "file.transfer.direction":"upload","file.source.path":self.source,
+            "file.size":self.total,"network.encrypted":true,
+            "network.protocol.name":"apple_screen_sharing",
         })
     }
 
@@ -451,12 +529,20 @@ impl Upload {
         let mut body = vec![0; size + 4];
         body[..4].copy_from_slice(&(size as u32).to_be_bytes());
         self.file.read_exact(&mut body[4..])?;
+        self.digest.update(&body[4..]);
         self.remaining -= size as u64;
         Ok(body)
     }
 }
 
 impl Download {
+    fn attributes(&self) -> Value {
+        json!({
+            "file.transfer.direction":"download","file.source.path":self.path,
+            "network.encrypted":true,"network.protocol.name":"apple_screen_sharing",
+        })
+    }
+
     fn receive(&mut self, command: u16, body: &[u8]) -> io::Result<Option<DownloadItem>> {
         match command {
             SUMMARY => {
@@ -488,7 +574,9 @@ impl Download {
                 }
                 self.item = Some(DownloadItem {
                     temporary: NamedTempFile::new()?,
+                    size,
                     remaining: size,
+                    digest: Sha256::new(),
                 });
             }
             DATA => self.write(packet_data(body, 0)?)?,
@@ -532,6 +620,7 @@ impl Download {
             .checked_sub(bytes.len() as u64)
             .ok_or_else(|| invalid("The Mac sent more data than the file contains."))?;
         item.temporary.write_all(bytes)?;
+        item.digest.update(bytes);
         item.remaining = remaining;
         Ok(())
     }
@@ -543,7 +632,7 @@ fn safe_windows_name(name: &str) -> bool {
         || name.encode_utf16().count() > 240
         || name
             .chars()
-            .any(|ch| ch.is_control() || "<>:\"/\\|?*".contains(ch))
+            .any(|ch| ch.is_control() || bidi_control(ch) || "<>:\"/\\|?*".contains(ch))
     {
         return false;
     }
@@ -560,6 +649,15 @@ fn safe_windows_name(name: &str) -> bool {
         base.strip_prefix(prefix)
             .is_some_and(|suffix| suffix.chars().count() == 1 && "0123456789¹²³".contains(suffix))
     })
+}
+
+/// Directional formatting can disguise an extension, so "invoice\u{202e}fdp.exe"
+/// is displayed as "invoiceexe.pdf".
+fn bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 fn valid_remote_path(path: &[u8]) -> bool {
@@ -776,6 +874,9 @@ mod tests {
             "COM1",
             "CONIN$",
             "x\0y",
+            "invoice\u{202e}fdp.exe",
+            "Mac\u{2067}.txt",
+            "Mac\u{200f}.txt",
         ] {
             assert!(!safe_windows_name(name), "accepted {name:?}");
         }
@@ -787,6 +888,7 @@ mod tests {
         let (request, _file) = ExportRequest::new("Mac.txt".into());
         let mut download = Download {
             request,
+            path: "/tmp/Mac.txt".into(),
             item: None,
             inflater: Decompress::new(true),
         };
@@ -801,5 +903,26 @@ mod tests {
         download.receive(DATA, &[0, 0, 0, 1, b'a']).unwrap();
         assert!(download.receive(END, &[0; 4]).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn unaccepted_drop_leaves_requested_and_failed_receipts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Windows.txt");
+        std::fs::write(&path, b"Windows file").unwrap();
+        let mut transfer = Transfer::new(Capabilities {
+            upload: true,
+            download: false,
+        });
+        assert!(transfer.offer(&path).is_some());
+        transfer.deadline = Instant::now();
+        assert!(transfer.tick(true).is_empty());
+        let names: Vec<_> = transfer.audit.iter().map(|(name, ..)| *name).collect();
+        assert_eq!(names, ["file.transfer.requested", "file.transfer.failed"]);
+        let failed = &transfer.audit[1].2;
+        assert_eq!(failed["file.transfer.direction"], "upload");
+        assert_eq!(failed["file.source.path"], path.to_string_lossy().as_ref());
+        assert_eq!(failed["file.size"], 12);
+        assert_eq!(failed["event.outcome"], "failure");
     }
 }

@@ -210,7 +210,8 @@ impl Client {
     }
 
     pub(crate) fn drop_file(&mut self, path: &std::path::Path, x: u16, y: u16) -> Result<()> {
-        self.channel.drop_file(path, x, y, self.backing)
+        self.channel.drop_file(path, x, y, self.backing)?;
+        self.record_file_audit()
     }
 
     pub(crate) fn take_file_status(&mut self) -> Option<String> {
@@ -223,7 +224,16 @@ impl Client {
         x: u16,
         y: u16,
     ) -> Result<()> {
-        self.channel.export_drag(request, x, y, self.backing)
+        self.channel.export_drag(request, x, y, self.backing)?;
+        self.record_file_audit()
+    }
+
+    /// Persist transfer receipts before any more file data crosses the connection.
+    fn record_file_audit(&mut self) -> Result<()> {
+        for (name, level, attributes) in self.channel.files.audit.drain(..) {
+            self.scope.critical(name, level, attributes)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn take_remote_drag(&mut self) -> Option<Option<String>> {
@@ -718,6 +728,7 @@ impl Client {
                 Notice::Unsupported(_) => (),
             }
         }
+        self.record_file_audit()?;
         while let Some(packet) = self.early.pop_front() {
             self.media(&packet, now)?;
         }
