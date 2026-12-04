@@ -63,6 +63,8 @@ export component ClipboardOverlay inherits Rectangle {
                     spacing: 12px;
                     CheckBox { text: "Share plain text over VNC (not encrypted)"; checked <=> root.shared; toggled => { root.changed(); } }
                     Text { text: root.mode; color: GlassTheme.muted; font-size: 12px; wrap: word-wrap; }
+                    // Keep this to one line; wrapped text inside conditionals is measured as a single line.
+                    if !root.ctrl-as-command : Text { text: "“Ctrl shortcuts act as Command” is off, so Ctrl+V can't paste from Windows."; color: GlassTheme.muted; font-size: 12px; }
                     if !root.ctrl-as-command : Button { text: "Paste Windows text"; enabled: root.shared; clicked => { root.paste-text(); } }
                     Text { text: "Encrypted text over SSH"; color: GlassTheme.ink; font-size: 15px; font-weight: 600; }
                     if root.connected : HorizontalLayout {
@@ -131,7 +133,7 @@ export component HighPerformanceClipboardOverlay inherits Rectangle {
                         ? "Off for all your Macs. Windows and the Mac keep separate clipboards."
                         : root.ctrl-as-command
                         ? "Copy and paste with Ctrl+C and Ctrl+V. Text, links, images, and rich text work both ways."
-                        : "Mac copies reach Windows automatically. To paste from Windows, use the button below.";
+                        : "“Ctrl shortcuts act as Command” is off, so Ctrl+V can't paste from Windows. Use the button below. Mac copies still reach Windows automatically.";
                     color: GlassTheme.muted;
                     wrap: word-wrap;
                 }
