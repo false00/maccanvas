@@ -90,8 +90,7 @@ export component App inherits Window {
     in property <string> audit-error;
     in-out property <bool> about-open: false;
     in-out property <bool> clipboard-open: false;
-    in property <bool> ssh-clipboard-selected: false;
-    out property <bool> clipboard-over-ssh: !hevc-active || ssh-clipboard-selected;
+    out property <bool> clipboard-over-ssh: !hevc-active;
     in-out property <bool> clipboard-shared: false;
     in property <string> clipboard-mode: "Standard VNC: Latin-1 compatibility mode.";
     in-out property <bool> files-open: false;
@@ -207,9 +206,7 @@ export component App inherits Window {
     callback open-logs();
     callback clipboard-changed();
     callback paste-windows-text();
-    callback copy-host-text();
     callback open-clipboard();
-    callback open-ssh-clipboard();
     callback close-clipboard();
     callback open-files();
     callback files-close();
@@ -678,22 +675,21 @@ export component App inherits Window {
 
     if root.clipboard-open && !root.clipboard-over-ssh : HighPerformanceClipboardOverlay {
         shared <=> root.clipboard-shared;
+        ctrl-as-command: root.ctrl-as-command;
         changed => { root.clipboard-changed(); }
         close => { root.close-clipboard(); }
-        open-ssh => { root.open-ssh-clipboard(); }
-        copy-text => { root.copy-host-text(); }
         paste-text => { root.paste-windows-text(); }
     }
 
     if root.clipboard-open && root.clipboard-over-ssh : ClipboardOverlay {
         shared <=> root.clipboard-shared;
-        mode: root.hevc-active ? "High Performance remains active while you copy text over SSH." : root.clipboard-mode;
-        vnc-available: !root.hevc-active;
+        mode: root.clipboard-mode;
+        ctrl-as-command: root.ctrl-as-command;
         host: root.files-host; port <=> root.files-port; username <=> root.files-username; password <=> root.files-password;
         has-saved: root.files-has-saved; use-saved <=> root.files-use-saved; connected: root.files-connected;
         connecting: root.files-connecting; busy: root.files-busy; key-pending: root.files-key-pending;
         fingerprint: root.files-fingerprint; key-algorithm: root.files-key-algorithm; key-command: root.files-key-command;
-        status: root.files-status; error: root.files-error; progress: root.files-progress; progress-label: root.files-progress-label;
+        status: root.files-status; error: root.files-error;
         changed => { root.clipboard-changed(); }
         close => { root.close-clipboard(); }
         paste-text => { root.paste-windows-text(); }

@@ -1652,27 +1652,6 @@ pub fn run(
         }
     });
     let weak = app.as_weak();
-    let copy_state = state.clone();
-    app.on_copy_host_text(move || {
-        let Some(app) = weak.upgrade() else {
-            return;
-        };
-        let mut state = copy_state.borrow_mut();
-        let result = state
-            .session
-            .as_ref()
-            .ok_or_else(|| Error::Clipboard("Connect to your Mac first".into()))
-            .and_then(Session::request_clipboard);
-        if let Err(error) = result {
-            notify(&app, error);
-            return;
-        }
-        state.clipboard_copy_until =
-            Some((Instant::now() + Duration::from_secs(2), native::sequence()));
-        app.set_clipboard_open(false);
-        app.invoke_focus_canvas();
-    });
-    let weak = app.as_weak();
     let paste_state = state.clone();
     app.on_paste_windows_text(move || {
         if let Some(app) = weak.upgrade() {
@@ -2418,61 +2397,6 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn high_performance_clipboard_can_open_ssh_with_native_sharing_off() {
-        use slint::{
-            LogicalPosition, Rgb8Pixel,
-            platform::{
-                Platform, PointerEventButton, WindowAdapter, WindowEvent,
-                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
-            },
-        };
-
-        struct Headless(Rc<MinimalSoftwareWindow>);
-        impl Platform for Headless {
-            fn create_window_adapter(
-                &self,
-            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-                Ok(self.0.clone())
-            }
-        }
-
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
-        let app = App::new().unwrap();
-        let weak = app.as_weak();
-        app.on_open_ssh_clipboard(move || weak.upgrade().unwrap().set_ssh_clipboard_selected(true));
-        app.set_connected(true);
-        app.set_hevc_active(true);
-        app.set_clipboard_open(true);
-        assert!(!app.get_clipboard_over_ssh());
-        assert!(!app.get_clipboard_shared());
-
-        app.show().unwrap();
-        window.set_size(slint::PhysicalSize::new(1024, 768));
-        window.dispatch_event(WindowEvent::WindowActiveChanged(true));
-        let mut pixels = vec![Rgb8Pixel::default(); 1024 * 768];
-        assert!(window.draw_if_needed(|renderer| {
-            renderer.render(&mut pixels, 1024);
-        }));
-
-        // The SSH button is in the header of the centered clipboard panel.
-        let position = LogicalPosition::new(630.0, 305.0);
-        app.window()
-            .dispatch_event(WindowEvent::PointerMoved { position });
-        app.window().dispatch_event(WindowEvent::PointerPressed {
-            position,
-            button: PointerEventButton::Left,
-        });
-        app.window().dispatch_event(WindowEvent::PointerReleased {
-            position,
-            button: PointerEventButton::Left,
-        });
-        assert!(app.get_clipboard_over_ssh());
-        assert!(app.get_hevc_active());
-        assert!(!app.get_clipboard_shared());
-    }
 
     #[test]
     fn named_modifiers_never_become_shortcut_letters() {

@@ -131,7 +131,6 @@ enum WriterCommand {
     ClipboardServer(crate::clipboard::Packet),
     ClipboardLocal(Content),
     ClipboardEnabled(bool),
-    ClipboardFetch,
     DropFile {
         path: std::path::PathBuf,
         x: u16,
@@ -385,15 +384,6 @@ impl Session {
             return Ok(());
         }
         self.post(WriterCommand::ClipboardLocal(content))
-    }
-
-    pub fn request_clipboard(&self) -> Result<()> {
-        if !self.uses_hevc() || !self.control.clipboard_enabled.load(Ordering::Acquire) {
-            return Err(Error::Clipboard(
-                "Enable High Performance clipboard sharing first".into(),
-            ));
-        }
-        self.post(WriterCommand::ClipboardFetch)
     }
 
     pub fn take_clipboard(&self) -> Result<Option<Content>> {
@@ -782,7 +772,6 @@ fn write_loop(
             continue;
         }
         match incoming.recv_timeout(delay) {
-            Ok(WriterCommand::ClipboardFetch) => (),
             Ok(WriterCommand::ClipboardEnabled(enabled)) => clipboard.enable(writer, enabled)?,
             Ok(WriterCommand::ClipboardLocal(content)) => {
                 let Some(text) = content.text else {

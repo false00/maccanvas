@@ -167,12 +167,11 @@ The optional converter uses standard LOAS/WAVE pipes, not a linked viewer codec.
 
 ## Clipboard and files
 
-In a High Performance session, open **Clipboard** and enable **Share text,
-images, and RTF** to share through Apple's encrypted Screen Sharing connection.
-Copy in the Mac window as usual. Press Ctrl+V in the Mac window to paste from
-Windows. Both directions support Unicode text, URLs, PNG images, and RTF in apps
-that provide or accept those formats. For manual plain-text transfers over
-SSH, choose **Clipboard → SSH clipboard** in the same High Performance session.
+In a High Performance session, open **Clipboard** and enable **Share clipboard
+with Mac** to share through Apple's encrypted Screen Sharing connection. Copy
+and paste with Ctrl+C and Ctrl+V in the Mac window as usual. Both directions
+support Unicode text, URLs, PNG images, and RTF in apps that provide or accept
+those formats.
 
 For a standard VNC session, click **Copy Mac** to open the Clipboard panel and
 enable optional VNC text sharing. Standard VNC supports Latin-1. Unicode

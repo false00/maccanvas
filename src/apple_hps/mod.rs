@@ -197,10 +197,6 @@ impl Client {
         self.channel.share_clipboard(enabled)
     }
 
-    pub fn request_clipboard(&mut self) -> Result<()> {
-        self.channel.request_clipboard()
-    }
-
     pub fn send_clipboard(&mut self, content: &crate::clipboard::Content) -> Result<()> {
         self.channel.send_clipboard(content)
     }

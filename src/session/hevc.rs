@@ -116,7 +116,6 @@ pub(super) fn run(
                     client.export_drag(request, x, y)?
                 }
                 Ok(WriterCommand::ClipboardEnabled(enabled)) => client.share_clipboard(enabled)?,
-                Ok(WriterCommand::ClipboardFetch) => client.request_clipboard()?,
                 Ok(WriterCommand::ClipboardLocal(content)) => {
                     match client.send_clipboard(&content) {
                         Ok(()) => {

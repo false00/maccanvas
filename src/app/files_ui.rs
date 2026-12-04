@@ -207,24 +207,18 @@ fn clipboard_command(app: &App, state: &State, action: ClipboardAction) -> Resul
 }
 
 fn request_clipboard(app: &App, state: &mut State, action: ClipboardAction) -> Result<()> {
+    state.release()?;
     if app.get_files_connected() {
-        state.release()?;
         clipboard_command(app, state, action)?;
         if !app.get_modal_open() {
             app.invoke_focus_canvas();
         }
     } else {
-        open_ssh_clipboard(app, state)?;
+        prepare_ssh(app, state)?;
         state.files.pending_clipboard = Some(action);
+        app.set_files_open(false);
+        app.set_clipboard_open(true);
     }
-    Ok(())
-}
-
-fn open_ssh_clipboard(app: &App, state: &mut State) -> Result<()> {
-    prepare_ssh(app, state)?;
-    app.set_files_open(false);
-    app.set_ssh_clipboard_selected(true);
-    app.set_clipboard_open(true);
     Ok(())
 }
 
@@ -258,17 +252,7 @@ pub(super) fn wire(app: &App, state: Rc<RefCell<State>>) {
             super::notify(&app, error);
         }
         app.set_files_open(false);
-        app.set_ssh_clipboard_selected(false);
         app.set_clipboard_open(true);
-    });
-    let weak = app.as_weak();
-    let ssh_clipboard = state.clone();
-    app.on_open_ssh_clipboard(move || {
-        if let Some(app) = weak.upgrade()
-            && let Err(error) = open_ssh_clipboard(&app, &mut ssh_clipboard.borrow_mut())
-        {
-            super::notify(&app, error);
-        }
     });
     let weak = app.as_weak();
     let clipboard_closing = state.clone();
@@ -284,7 +268,6 @@ pub(super) fn wire(app: &App, state: Rc<RefCell<State>>) {
                 }
             }
             app.set_clipboard_open(false);
-            app.set_ssh_clipboard_selected(false);
             if app.get_connected() {
                 app.invoke_focus_canvas();
             }

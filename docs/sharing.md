@@ -5,12 +5,12 @@ and drop in High Performance mode. The **Files** browser uses SSH/SFTP.
 
 ## High Performance clipboard
 
-In an HEVC session, enable **Share text, images, and RTF** in **Clipboard** to
+In an HEVC session, enable **Share clipboard with Mac** in **Clipboard** to
 share Unicode text, web URLs, PNG images, and RTF over the encrypted Apple Screen
 Sharing connection. Copy in the Mac window and paste in Windows as usual.
 Ctrl+V in the connected viewer sends the Windows clipboard before forwarding the paste to
-the Mac when **Ctrl shortcuts act as Command** is enabled. You can also share,
-pause, copy, or paste from the **Clipboard** toolbar panel.
+the Mac when **Ctrl shortcuts act as Command** is enabled. When it is off, the
+**Clipboard** panel shows **Paste Windows clipboard** instead.
 
 Windows bitmap clipboard images and Mac TIFF clipboard images can be converted
 to PNG. Mac TIFF images must be uncompressed or use LZW, Deflate, or PackBits
@@ -38,8 +38,9 @@ its receipt records the staged temporary file instead.
 
 1. Connect to the Mac.
 2. Before SSH is connected, click **Copy Mac** in the toolbar to open the Clipboard
-   authentication panel and enable **Share plain-text clipboard over VNC**.
-3. Use Ctrl+C / Ctrl+V with the default Ctrl-to-Command mapping.
+   authentication panel and enable **Share plain text over VNC (not encrypted)**.
+3. Use Ctrl+C / Ctrl+V with the default Ctrl-to-Command mapping. When it is off,
+   the panel shows **Paste Windows text**.
 
 Windows clipboard text is read only when you request a paste, not continuously
 monitored. Incoming Mac text is applied while the remote canvas has focus and
@@ -139,10 +140,6 @@ application is modifying it. A trusted host key authenticates the server; it
 does not prove that the server or its filesystem is uncompromised.
 
 ## Encrypted Unicode clipboard over SSH
-
-In a High Performance session, open **Clipboard → SSH clipboard**, connect,
-then use **Copy Mac text** or **Send Windows text**. This works with native
-clipboard sharing turned off and reuses an existing SSH connection from **Files**.
 
 In a standard VNC session, use **Copy Mac** or **Send Windows** in the main toolbar.
 The first action opens SSH authentication. After a successful connection the
