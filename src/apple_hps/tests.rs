@@ -24,7 +24,27 @@ use crate::{
     streaming::{Encoding, StreamSettings},
 };
 
-use super::crypto::{Records, SrtpSender};
+use super::{
+    Hardware420Failure,
+    crypto::{Records, SrtpSender},
+    hardware_420_failure,
+};
+
+#[test]
+fn automatic_420_falls_back_after_reset_retries() {
+    for consecutive_errors in [1, 2] {
+        assert_eq!(
+            hardware_420_failure(consecutive_errors, true),
+            Hardware420Failure::Retry
+        );
+        assert_eq!(
+            hardware_420_failure(consecutive_errors, false),
+            Hardware420Failure::Retry
+        );
+    }
+    assert_eq!(hardware_420_failure(3, true), Hardware420Failure::Software);
+    assert_eq!(hardware_420_failure(3, false), Hardware420Failure::Stop);
+}
 
 static PEER_TEST: Mutex<()> = Mutex::new(());
 
@@ -539,8 +559,9 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize, test_fil
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(5));
     };
-    assert_eq!((frame.size.width, frame.size.height), (64, 48));
-    assert_eq!(&frame.rgba[..4], &[0, 42, 0, 255]);
+    assert_eq!((frame.source.width, frame.source.height), (64, 48));
+    assert_eq!(&frame.image.rgba[..4], &[0, 42, 0, 255]);
+    assert!(frame.assembled_at.is_some());
     assert_eq!(
         session
             .counters

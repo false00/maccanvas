@@ -234,7 +234,7 @@ pub(super) fn run(
                     *frames
                         .lock()
                         .map_err(|_| Error::Display("Frame queue is unavailable".into()))? =
-                        Some(Arc::new(frame));
+                        Some(frame);
                 }
                 apple_hps::Frame::Gpu(frame) => {
                     frames

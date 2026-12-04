@@ -155,6 +155,10 @@ export component App inherits Window {
     in-out property <bool> manual-bandwidth: false;
     in-out property <string> target-mbps: "10";
     in-out property <bool> manual-hevc-bitrate: false;
+    in-out property <bool> planar-fit: false;
+    in-out property <int> hevc-color-index: 0;
+    in property <bool> automatic-hevc-420: false;
+    in property <bool> ffmpeg-software-requested: false;
     in-out property <string> hevc-mbps: "60";
     in-out property <string> max-fps: "60";
     in property <string> encoding-description;
@@ -615,6 +619,23 @@ export component App inherits Window {
                         }
                         if root.encoding-index >= 2 : CheckBox { text: "Use a manual bandwidth target"; checked <=> root.manual-bandwidth; }
                         if root.encoding-index < 2 : CheckBox { text: "Use a manual HEVC bitrate ceiling"; checked <=> root.manual-hevc-bitrate; }
+                        if root.encoding-index < 2 : HorizontalLayout {
+                            spacing: 8px;
+                            Caption { text: "HEVC color mode"; }
+                            ComboBox {
+                                accessible-label: "HEVC color mode";
+                                model: [root.automatic-hevc-420 ? "Automatic (hardware 4:2:0)" : "Automatic", "Hardware 4:2:0", "Standard HEVC"];
+                                current-index <=> root.hevc-color-index;
+                            }
+                        }
+                        if root.encoding-index < 2 : Text {
+                            text: root.hevc-color-index == 1 ? "Requests 4:2:0 from the Mac for GPU decoding. Requires a compatible GPU and the optional FFmpeg bridge. Colored text may look softer."
+                                : root.hevc-color-index == 2 ? "Keeps the original HEVC color negotiation. MacCanvas selects the decoder separately."
+                                : root.automatic-hevc-420 ? "Uses 4:2:0 with GPU decoding on this setup."
+                                : "Uses the original HEVC color negotiation on this setup.";
+                            color: root.muted; font-size: 11px; wrap: word-wrap;
+                        }
+                        if root.encoding-index < 2 && root.ffmpeg-software-requested && root.hevc-color-index != 1 : CheckBox { text: "Scale small windows in FFmpeg software mode"; checked <=> root.planar-fit; }
                         if root.manual-hevc-bitrate && root.encoding-index < 2 : HorizontalLayout {
                             Caption { text: "HEVC bitrate (Mbps)"; }
                             LineEdit { accessible-label: "HEVC bitrate Mbps"; text <=> root.hevc-mbps; input-type: InputType.decimal; }
@@ -623,7 +644,7 @@ export component App inherits Window {
                             Caption { text: "Target (Mbps)"; }
                             LineEdit { accessible-label: "Bandwidth target Mbps"; text <=> root.target-mbps; input-type: InputType.decimal; }
                         }
-                        Text { text: root.encoding-index < 2 ? "Adaptive bitrate is the default. A manual ceiling requests your chosen Mbps from the Mac; static screens and encoder limits can lower the actual rate, and bursts may exceed it. Compression, JPEG quality and the VNC bandwidth target do not apply. Apply reconnects when changing transports, HEVC presets or the bitrate ceiling; saved logins require Windows Hello again." : "Automatic means no bandwidth target. A manual target spaces screen requests based on received bytes; bursts can exceed it. Apply reconnects automatically when switching to or from HEVC. Other VNC changes apply live."; color: root.muted; font-size: 12px; wrap: word-wrap; }
+                        Text { text: root.encoding-index < 2 ? "Adaptive bitrate is the default. A manual ceiling requests your chosen Mbps from the Mac; static screens and encoder limits can lower the actual rate, and bursts may exceed it. Compression, JPEG quality and the VNC bandwidth target do not apply. Apply reconnects when changing transports, HEVC presets, the HEVC color mode or the bitrate ceiling; saved logins require Windows Hello again." : "Automatic means no bandwidth target. A manual target spaces screen requests based on received bytes; bursts can exceed it. Apply reconnects automatically when switching to or from HEVC. Other VNC changes apply live."; color: root.muted; font-size: 12px; wrap: word-wrap; }
                         HorizontalLayout {
                             Caption { text: "Frame rate limit"; }
                             LineEdit { accessible-label: "Maximum FPS"; width: 88px; text <=> root.max-fps; input-type: InputType.number; }

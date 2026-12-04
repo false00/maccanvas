@@ -3427,6 +3427,8 @@ name = "native-hevc"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "fast_image_resize",
+ "libloading",
 ]
 
 [[package]]
