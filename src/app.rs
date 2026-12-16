@@ -1293,6 +1293,19 @@ pub fn run(
     };
     let path = directory.join("settings.json");
     let settings = Settings::load(&path)?;
+    let mut readback_requested = !maccanvas::render::gpu::direct_sharing_enabled();
+    if !readback_requested
+        && let Err(error) = slint::BackendSelector::new()
+            .require_opengl_with_version(3, 3)
+            .select()
+    {
+        audit.event(
+            "media.hevc.presentation.fallback",
+            Level::Info,
+            json!({"media.presentation":"gpu_readback","error.message":error.to_string()}),
+        )?;
+        readback_requested = true;
+    }
     let app = App::new().map_err(|error| Error::Display(error.to_string()))?;
     app.set_dark_theme(match preview_theme {
         Some(dark) => dark,
@@ -1394,7 +1407,6 @@ pub fn run(
     let render_state = state.clone();
     let render_app = app.as_weak();
     let mut shared_gpu: Option<maccanvas::render::gpu::interop::Interop> = None;
-    let readback_requested = !maccanvas::render::gpu::direct_sharing_enabled();
     let mut sharing_failed = readback_requested;
     let mut sharing_reported = false;
     let mut fallback_image: Option<(Arc<maccanvas::render::gpu::nvdec::Frame>, slint::Image)> =
@@ -1440,6 +1452,7 @@ pub fn run(
                             Err(error) => {
                                 interop.finish();
                                 sharing_failed = true;
+                                sharing_reported = false;
                                 let _ = render_state.borrow().audit.event("media.hevc.presentation.fallback", Level::Info,
                                     json!({"media.presentation":"gpu_readback","error.message":error.to_string()}));
                                 None
@@ -1455,7 +1468,11 @@ pub fn run(
                         fallback_image = None;
                         app.set_frame_image(image);
                     } else {
-                        if sharing_failed { shared_gpu = None; }
+                        if sharing_failed && shared_gpu.is_some() {
+                            // Release Slint's borrowed texture before unregistering it.
+                            app.set_frame_image(slint::Image::default());
+                            shared_gpu = None;
+                        }
                         let unchanged = fallback_image.as_ref().is_some_and(|(previous, _)| Arc::ptr_eq(previous, &frame));
                         if !unchanged {
                             match frame.read_rgba() {
@@ -1464,7 +1481,10 @@ pub fn run(
                                     pixels.make_mut_bytes().copy_from_slice(&rgba);
                                     fallback_image = Some((frame, slint::Image::from_rgba8(pixels)));
                                 }
-                                Err(error) => notify(&app, error),
+                                Err(error) => {
+                                    notify(&app, error);
+                                    return;
+                                }
                             }
                         }
                         if let Some((_, image)) = &fallback_image {
@@ -1490,11 +1510,11 @@ pub fn run(
                 }
             }
             slint::RenderingState::RenderingTeardown => {
-                let _ = app.as_weak().upgrade_in_event_loop(|app| {
-                    app.set_frame_image(slint::Image::default());
-                });
+                app.set_frame_image(slint::Image::default());
                 shared_gpu = None;
                 fallback_image = None;
+                sharing_failed = readback_requested;
+                sharing_reported = false;
                 render_state.borrow_mut().gpu_renderer = false;
             }
             _ => (),

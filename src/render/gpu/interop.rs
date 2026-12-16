@@ -11,7 +11,10 @@ use windows::{
     core::Interface,
 };
 
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    geometry::Extent,
+};
 
 use super::nvdec::Frame;
 
@@ -26,6 +29,8 @@ type GetInteger = unsafe extern "system" fn(u32, *mut i32);
 type Bind = unsafe extern "system" fn(u32, u32);
 type Parameter = unsafe extern "system" fn(u32, u32, i32);
 type GetError = unsafe extern "system" fn() -> u32;
+type GetTextureLevel = unsafe extern "system" fn(u32, i32, u32, *mut i32);
+type GetString = unsafe extern "system" fn(u32) -> *const std::ffi::c_char;
 
 #[link(name = "opengl32")]
 unsafe extern "system" {
@@ -48,9 +53,24 @@ fn load<T: Copy>(get: &dyn Fn(&CStr) -> *const c_void, name: &CStr) -> Result<T>
 
 struct Entry {
     texture: ID3D11Texture2D,
-    image: slint::Image,
+    image: Option<slint::Image>,
     object: *mut c_void,
-    name: u32,
+    name: NonZeroU32,
+}
+
+fn validate_surface(expected: Extent, width: i32, height: i32, error: u32) -> Result<()> {
+    if error != 0 {
+        return Err(Error::Display(format!(
+            "Shared video texture initialization failed (OpenGL 0x{error:04x})"
+        )));
+    }
+    if (width, height) != (expected.width as i32, expected.height as i32) {
+        return Err(Error::Display(format!(
+            "Shared texture is {width}x{height}, expected {}x{}",
+            expected.width, expected.height
+        )));
+    }
+    Ok(())
 }
 
 pub struct Interop {
@@ -67,6 +87,7 @@ pub struct Interop {
     bind: Bind,
     parameter: Parameter,
     error: GetError,
+    texture_level: GetTextureLevel,
     handle: *mut c_void,
     device: Option<ID3D11Device>,
     entries: Vec<Entry>,
@@ -85,6 +106,19 @@ impl Interop {
                 "The renderer does not expose a native WGL context".into(),
             ));
         }
+        // A WGL-backed OpenGL ES context can return non-null interop entry points
+        // and report successful registration while exposing an empty texture.
+        let get_string: GetString = load(get, c"glGetString")?;
+        let version = unsafe { get_string(0x1f02) };
+        if version.is_null()
+            || unsafe { CStr::from_ptr(version) }
+                .to_bytes()
+                .starts_with(b"OpenGL ES")
+        {
+            return Err(Error::Display(
+                "D3D11 video texture sharing requires desktop OpenGL".into(),
+            ));
+        }
         Ok(Self {
             context,
             open: load(get, c"wglDXOpenDeviceNV")?,
@@ -99,6 +133,7 @@ impl Interop {
             bind: load(get, c"glBindTexture")?,
             parameter: load(get, c"glTexParameteri")?,
             error: load(get, c"glGetError")?,
+            texture_level: load(get, c"glGetTexLevelParameteriv")?,
             handle: std::ptr::null_mut(),
             device: None,
             entries: Vec::new(),
@@ -115,18 +150,17 @@ impl Interop {
             ));
         }
         self.finish();
-        for _ in 0..16 {
-            if unsafe { (self.error)() } == 0 {
-                break;
-            }
-        }
         let device = frame.device();
         let texture = frame.texture();
         if self
             .device
             .as_ref()
             .is_some_and(|current| current.as_raw() != device.as_raw())
-            || self.entries.len() >= 8
+            || self
+                .entries
+                .first()
+                .and_then(|entry| entry.image.as_ref())
+                .is_some_and(|image| image.size() != (frame.size.width, frame.size.height).into())
         {
             self.clear();
         }
@@ -146,6 +180,15 @@ impl Interop {
         {
             index
         } else {
+            if self.entries.len() >= 8 {
+                return Err(Error::Display("Too many shared video textures".into()));
+            }
+            // Only drain pre-existing renderer errors before initializing a new texture.
+            for _ in 0..16 {
+                if unsafe { (self.error)() } == 0 {
+                    break;
+                }
+            }
             let mut name = 0;
             unsafe { (self.generate)(1, &mut name) };
             let name = NonZeroU32::new(name)
@@ -158,18 +201,11 @@ impl Interop {
                     "Cannot register the decoded GPU texture for presentation".into(),
                 ));
             }
-            let image = unsafe {
-                slint::BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(
-                    name,
-                    (frame.size.width, frame.size.height).into(),
-                )
-                .build()
-            };
             self.entries.push(Entry {
                 texture,
-                image,
+                image: None,
                 object,
-                name: name.get(),
+                name,
             });
             self.entries.len() - 1
         };
@@ -181,24 +217,39 @@ impl Interop {
         }
         self.locked = Some(index);
         self.held = Some(frame.clone());
-        unsafe {
+        if let Some(image) = &entry.image {
+            return Ok(image.clone());
+        }
+        let (width, height) = unsafe {
             let mut previous = 0;
+            let mut width = 0;
+            let mut height = 0;
             (self.get_integer)(0x8069, &mut previous);
-            (self.bind)(0x0de1, entry.name);
+            (self.bind)(0x0de1, entry.name.get());
             (self.parameter)(0x0de1, 0x2801, 0x2601);
             (self.parameter)(0x0de1, 0x2800, 0x2601);
             (self.parameter)(0x0de1, 0x2802, 0x812f);
             (self.parameter)(0x0de1, 0x2803, 0x812f);
+            (self.texture_level)(0x0de1, 0, 0x1000, &mut width);
+            (self.texture_level)(0x0de1, 0, 0x1001, &mut height);
             (self.bind)(0x0de1, previous as u32);
-        }
+            (width, height)
+        };
         let error = unsafe { (self.error)() };
-        if error != 0 {
+        if let Err(error) = validate_surface(frame.size, width, height, error) {
             self.finish();
-            return Err(Error::Display(format!(
-                "Shared video texture initialization failed (OpenGL 0x{error:04x})"
-            )));
+            return Err(error);
         }
-        Ok(entry.image.clone())
+        // SAFETY: the current context owns this locked, validated RGBA texture.
+        let image = unsafe {
+            slint::BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(
+                entry.name,
+                (frame.size.width, frame.size.height).into(),
+            )
+            .build()
+        };
+        self.entries[index].image = Some(image.clone());
+        Ok(image)
     }
 
     pub fn finish(&mut self) {
@@ -219,7 +270,7 @@ impl Interop {
         for entry in self.entries.drain(..) {
             unsafe {
                 (self.unregister)(self.handle, entry.object);
-                (self.delete)(1, &entry.name);
+                (self.delete)(1, &entry.name.get());
             }
         }
         if !self.handle.is_null() {
@@ -235,5 +286,20 @@ impl Drop for Interop {
         if unsafe { wglGetCurrentContext() } == self.context {
             self.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_texture_requires_valid_storage_for_the_entire_frame() {
+        let frame = Extent::new(2560, 1440).unwrap();
+        assert!(validate_surface(frame, 2560, 1440, 0).is_ok());
+        assert!(validate_surface(frame, 0, 0, 0).is_err());
+        assert!(validate_surface(frame, 2560, 1448, 0).is_err());
+        assert!(validate_surface(frame, 1920, 1440, 0).is_err());
+        assert!(validate_surface(frame, 2560, 1440, 0x0502).is_err());
     }
 }

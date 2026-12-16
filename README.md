@@ -285,11 +285,15 @@ Use `MACCANVAS_VIDEO_DECODER=d3d11` to test the Intel/AMD-first D3D11 path on a
 hybrid system, or `MACCANVAS_VIDEO_DECODER=nvdec` to test NVIDIA NVDEC only.
 These are explicit diagnostic overrides; unset the variable or use `auto` to
 follow Windows' GPU selection.
-GPU decoding and color conversion use NVDEC or D3D11, followed by a readback for
-the Slint GPU renderer. Direct D3D11/OpenGL texture sharing is experimental and
-disabled by default after failing live presentation testing; it can be requested
-with `MACCANVAS_GPU_PRESENTATION=shared` for diagnostics only. Unsupported streams
-or hardware decode errors fall back to libde265. HEVC frames use a bounded
+GPU decoding and color conversion use NVDEC or D3D11. By default, MacCanvas
+reads the result back to the CPU for display. To try direct GPU presentation,
+set `MACCANVAS_GPU_PRESENTATION=shared` before launch. This requests desktop
+OpenGL 3.3 and shares D3D11 video textures with Slint on compatible drivers.
+MacCanvas checks each new texture before drawing it and falls back to readback
+if sharing fails. The log records the selected path in
+`media.hevc.presentation.selected`. Set `MACCANVAS_GPU_PRESENTATION=readback`
+or remove the variable to restore the default. Unsupported streams or hardware
+decode errors fall back to libde265. HEVC frames use a bounded
 latest-frame pacer, and cached Mac cursor shapes are drawn locally.
 
 Protocol references and prior art: [TigerVNC](https://tigervnc.org/),
