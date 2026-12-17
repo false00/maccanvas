@@ -33,7 +33,7 @@ Uninstalling the viewer does not erase audit evidence.
 | Consent and vault | Hello requested/completed/denied, safe local denial reasons, credential read/save/delete requests and outcomes; no secret values |
 | SSH trust | Host-key algorithm, SHA-256 fingerprint, first-use approval/pinning, changed-key blocks before credential access |
 | HEVC | Authentication/control/media negotiation stages, codec and geometry, canvas changes and pictures dropped for not matching the canvas, actual first decoded frame, safe RTP/reassembly counters, keyframe recovery and decode failures; no keys, encoded payloads, or images |
-| Audio | Component download size/hash, isolated converter path/PID and lifecycle, format, actual first decoded AAC frame, authenticated packet/loss/queue counters and playback failures; no audio samples or encoded content |
+| Audio | Component download size/hash, isolated converter path/PID and lifecycle, format, actual first decoded AAC frame, Mac audio stream changes, authenticated packet/loss/queue counters and playback failures; no audio samples or encoded content |
 | Operations | Settings persistence, directory-browse path/count/failures, numeric SFTP status (`error.code`, `sftp.status_code`), SFTP and High Performance drag-and-drop file-transfer requests/commit/completion/failure/cancellation, selected paths, sizes, source modification time when available, SHA-256 receipts, temporary-file paths and cleanup failures |
 | Updates | Official check outcomes, expected artifact version/size/hash, verification/preflight, replacement and recovery outcomes |
 | Clipboard | Direction, encoding, byte counts, accepted/ignored/applied outcomes; never clipboard data or hashes |

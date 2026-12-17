@@ -164,6 +164,22 @@ fn canvas_answer(canvas_height: u8) -> Vec<u8> {
     message
 }
 
+/// Streams the recorded Apple AAC-ELD fixture as one encrypted audio source.
+fn send_audio(socket: &UdpSocket, target: std::net::SocketAddr, key: &[u8; 46], ssrc: u32) {
+    let mut sender = SrtpSender::new(key, ssrc);
+    let mut audio = &include_bytes!("../../tests/data/apple-aac-eld-stereo.aaceld")[..];
+    let mut timestamp = 0u32;
+    while !audio.is_empty() {
+        let size = usize::from(u16::from_be_bytes([audio[0], audio[1]]));
+        let wire = sender
+            .packet(&audio[2..size + 2], timestamp, 101, false)
+            .unwrap();
+        socket.send_to(&wire, target).unwrap();
+        audio = &audio[size + 2..];
+        timestamp += 900;
+    }
+}
+
 fn media_answer() -> Vec<u8> {
     let plist = answer_plist(48);
     let mut message = vec![0, 0, 0, 3];
@@ -208,7 +224,7 @@ fn cold_hevc_connection_retries_before_showing_an_error() {
 }
 
 #[test]
-fn hevc_canvas_change_drops_stale_pictures_instead_of_disconnecting() {
+fn hevc_display_change_keeps_video_and_audio_without_reconnecting() {
     encrypted_apple_peer(false, 0, false, true);
 }
 
@@ -252,7 +268,7 @@ fn encrypted_apple_peer(
     drop_connection: bool,
     startup_failures: usize,
     test_files: bool,
-    canvas_change: bool,
+    display_change: bool,
 ) {
     let _peer_test = PEER_TEST.lock().unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -260,7 +276,7 @@ fn encrypted_apple_peer(
     let (listener, video_socket, control_socket, port) = bind_loopback_peer();
     let (observed, received) = mpsc::channel();
     let (shutdown, shutdown_requested) = mpsc::channel();
-    let (proceed, canvas_steps) = mpsc::channel::<()>();
+    let (proceed, display_steps) = mpsc::channel::<()>();
     let private = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
     let public = private.to_public_key().to_public_key_der().unwrap();
     let server = thread::spawn(move || {
@@ -374,18 +390,12 @@ fn encrypted_apple_peer(
                 .unwrap();
             video_socket.send_to(&wire, (peer.ip(), port + 1)).unwrap();
         }
-        let mut audio_sender = SrtpSender::new(&audio_key, 0x5678);
-        let mut audio = &include_bytes!("../../tests/data/apple-aac-eld-stereo.aaceld")[..];
-        let mut timestamp = 0u32;
-        while !audio.is_empty() {
-            let size = usize::from(u16::from_be_bytes([audio[0], audio[1]]));
-            let wire = audio_sender
-                .packet(&audio[2..size + 2], timestamp, 101, false)
-                .unwrap();
-            control_socket.send_to(&wire, (peer.ip(), port)).unwrap();
-            audio = &audio[size + 2..];
-            timestamp += 900;
-        }
+        send_audio(
+            &control_socket,
+            std::net::SocketAddr::new(peer.ip(), port),
+            &audio_key,
+            0x5678,
+        );
         let mut pointer = false;
         let mut key = false;
         let mut wheel = Vec::new();
@@ -468,11 +478,11 @@ fn encrypted_apple_peer(
             assert_eq!(&keepalive[..length], &[0]);
         }
         observed.send(()).unwrap();
-        if canvas_change {
+        if display_change {
             // First a picture of the old size follows a new canvas, then the canvas
             // and the pictures agree again.
             for (canvas_height, timestamp) in [(50, 126_456), (48, 129_456)] {
-                canvas_steps.recv_timeout(Duration::from_secs(10)).unwrap();
+                display_steps.recv_timeout(Duration::from_secs(10)).unwrap();
                 socket
                     .write_all(&cipher.encrypt(&canvas_answer(canvas_height)).unwrap())
                     .unwrap();
@@ -484,6 +494,14 @@ fn encrypted_apple_peer(
                     video_socket.send_to(&wire, (peer.ip(), port + 1)).unwrap();
                 }
             }
+            // The Mac also restarts its audio under a new SSRC.
+            display_steps.recv_timeout(Duration::from_secs(10)).unwrap();
+            send_audio(
+                &control_socket,
+                std::net::SocketAddr::new(peer.ip(), port),
+                &audio_key,
+                0x9abc,
+            );
         }
         if test_files {
             exchange_files(&mut socket, &mut cipher);
@@ -656,7 +674,7 @@ fn encrypted_apple_peer(
         .unwrap();
     received.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(!session.is_closed());
-    if canvas_change {
+    if display_change {
         let wait_for_record = |name: &str| {
             let deadline = Instant::now() + Duration::from_secs(5);
             while !std::fs::read_to_string(audit.audit().path())
@@ -684,6 +702,8 @@ fn encrypted_apple_peer(
             thread::sleep(Duration::from_millis(5));
         };
         assert_eq!((frame.size.width, frame.size.height), (64, 48));
+        proceed.send(()).unwrap();
+        wait_for_record("media.audio.source.changed");
         assert!(!session.is_closed());
         assert!(
             !receiver
@@ -772,7 +792,7 @@ fn encrypted_apple_peer(
         .filter(|record| record["event_name"] == "session.connection.retry.scheduled")
         .count();
     assert_eq!(retry_records, startup_failures);
-    if canvas_change {
+    if display_change {
         let events = |name: &str| {
             log.lines()
                 .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
@@ -781,6 +801,8 @@ fn encrypted_apple_peer(
         };
         assert_eq!(events("media.hevc.canvas.changed"), 2);
         assert_eq!(events("media.hevc.canvas.mismatch"), 1);
+        assert_eq!(events("media.audio.source.changed"), 1);
+        assert_eq!(events("media.audio.failed"), 0);
     }
     assert!(log.contains("media.hevc.first_frame"));
     assert!(log.contains("media.audio.first_frame"));

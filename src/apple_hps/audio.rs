@@ -352,15 +352,23 @@ fn source(
                                     "The Mac sent an unsupported audio access-unit size",
                                 ));
                             }
-                            let selected = selected.get_or_insert(packet.ssrc);
-                            if *selected != packet.ssrc {
-                                packet.payload.zeroize();
-                                if last_packet.elapsed() > Duration::from_millis(500) {
-                                    return Err(sound::failed(
-                                        "The Mac audio source changed; retry audio to reconnect",
-                                    ));
+                            let current = *selected.get_or_insert(packet.ssrc);
+                            if current != packet.ssrc {
+                                if last_packet.elapsed() <= Duration::from_millis(500) {
+                                    packet.payload.zeroize();
+                                    continue;
                                 }
-                                continue;
+                                // The Mac restarts its audio under a new SSRC, for example
+                                // after a display change. Follow it once the old one is quiet.
+                                scope.event(
+                                    "media.audio.source.changed",
+                                    Level::Info,
+                                    json!({"audio.ssrc":packet.ssrc,"audio.ssrc.previous":current}),
+                                )?;
+                                selected = Some(packet.ssrc);
+                                receiver.reset();
+                                jitter = Jitter::new();
+                                publisher.clear()?;
                             }
                             last_packet = Instant::now();
                             metrics.packets.fetch_add(1, Ordering::Relaxed);
