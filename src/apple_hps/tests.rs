@@ -133,10 +133,10 @@ fn media_payloads() -> Vec<Vec<u8>> {
     out
 }
 
-fn media_answer() -> Vec<u8> {
+fn answer_plist(canvas_height: u8) -> Vec<u8> {
     let mut encoded = ZlibEncoder::new(Vec::new(), Compression::default());
     encoded
-        .write_all(&[0x2a, 6, 0x20, 64, 0x28, 48, 0x30, 1])
+        .write_all(&[0x2a, 6, 0x20, 64, 0x28, canvas_height, 0x30, 1])
         .unwrap();
     let mut dictionary = Dictionary::new();
     dictionary.insert(
@@ -150,7 +150,22 @@ fn media_answer() -> Vec<u8> {
     let mut combined = super::offers::Offers::new(false, 0).unwrap().audio;
     combined.extend_from_slice(&[17; 92]);
     combined.extend_from_slice(&plist);
-    plist = combined;
+    combined
+}
+
+/// A later media answer that only announces a new 64-pixel-wide canvas.
+fn canvas_answer(canvas_height: u8) -> Vec<u8> {
+    let plist = answer_plist(canvas_height);
+    let mut message = vec![0, 0, 0, 1];
+    message.extend_from_slice(&[0; 8]);
+    message.extend_from_slice(&1010_i32.to_be_bytes());
+    message.extend_from_slice(&(plist.len() as u16).to_be_bytes());
+    message.extend_from_slice(&plist);
+    message
+}
+
+fn media_answer() -> Vec<u8> {
+    let plist = answer_plist(48);
     let mut message = vec![0, 0, 0, 3];
     message.extend_from_slice(&[0; 8]);
     message.extend_from_slice(&1105_i32.to_be_bytes());
@@ -179,17 +194,22 @@ fn media_answer() -> Vec<u8> {
 
 #[test]
 fn encrypted_apple_peer_decodes_real_hevc_and_preserves_input_and_hello_gates() {
-    encrypted_apple_peer(false, 0, false);
+    encrypted_apple_peer(false, 0, false, false);
 }
 
 #[test]
 fn unexpected_hevc_control_disconnect_requests_automatic_reconnect() {
-    encrypted_apple_peer(true, 0, false);
+    encrypted_apple_peer(true, 0, false, false);
 }
 
 #[test]
 fn cold_hevc_connection_retries_before_showing_an_error() {
-    encrypted_apple_peer(false, 2, false);
+    encrypted_apple_peer(false, 2, false, false);
+}
+
+#[test]
+fn hevc_canvas_change_drops_stale_pictures_instead_of_disconnecting() {
+    encrypted_apple_peer(false, 0, false, true);
 }
 
 const DROP_FILE: &[u8] = b"The encrypted Windows file contents.";
@@ -197,7 +217,7 @@ const FETCH_FILE: &[u8] = b"The encrypted Mac file contents.";
 
 #[test]
 fn encrypted_apple_file_drag_round_trips() {
-    encrypted_apple_peer(false, 0, true);
+    encrypted_apple_peer(false, 0, true, false);
 }
 
 fn bind_loopback_peer() -> (TcpListener, UdpSocket, UdpSocket, u16) {
@@ -228,13 +248,19 @@ fn bind_loopback_peer() -> (TcpListener, UdpSocket, UdpSocket, u16) {
     panic!("Could not reserve Apple Screen Sharing test ports: {last_error:?}");
 }
 
-fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize, test_files: bool) {
+fn encrypted_apple_peer(
+    drop_connection: bool,
+    startup_failures: usize,
+    test_files: bool,
+    canvas_change: bool,
+) {
     let _peer_test = PEER_TEST.lock().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let mut audit = Audit::start(directory.path().join("audit")).unwrap();
     let (listener, video_socket, control_socket, port) = bind_loopback_peer();
     let (observed, received) = mpsc::channel();
     let (shutdown, shutdown_requested) = mpsc::channel();
+    let (proceed, canvas_steps) = mpsc::channel::<()>();
     let private = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
     let public = private.to_public_key().to_public_key_der().unwrap();
     let server = thread::spawn(move || {
@@ -442,6 +468,23 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize, test_fil
             assert_eq!(&keepalive[..length], &[0]);
         }
         observed.send(()).unwrap();
+        if canvas_change {
+            // First a picture of the old size follows a new canvas, then the canvas
+            // and the pictures agree again.
+            for (canvas_height, timestamp) in [(50, 126_456), (48, 129_456)] {
+                canvas_steps.recv_timeout(Duration::from_secs(10)).unwrap();
+                socket
+                    .write_all(&cipher.encrypt(&canvas_answer(canvas_height)).unwrap())
+                    .unwrap();
+                thread::sleep(Duration::from_millis(100));
+                for (index, payload) in payloads.iter().enumerate() {
+                    let wire = encryption
+                        .packet(payload, timestamp, 100, index + 1 == payloads.len())
+                        .unwrap();
+                    video_socket.send_to(&wire, (peer.ip(), port + 1)).unwrap();
+                }
+            }
+        }
         if test_files {
             exchange_files(&mut socket, &mut cipher);
         }
@@ -613,6 +656,41 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize, test_fil
         .unwrap();
     received.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(!session.is_closed());
+    if canvas_change {
+        let wait_for_record = |name: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !std::fs::read_to_string(audit.audit().path())
+                .unwrap()
+                .contains(name)
+            {
+                assert!(Instant::now() < deadline, "missing audit record {name}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        *frames.lock().unwrap() = None;
+        proceed.send(()).unwrap();
+        wait_for_record("media.hevc.canvas.mismatch");
+        assert!(frames.lock().unwrap().is_none());
+        proceed.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let frame = loop {
+            if let Some(frame) = frames.lock().unwrap().clone() {
+                break frame;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no picture arrived once the canvas settled"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!((frame.size.width, frame.size.height), (64, 48));
+        assert!(!session.is_closed());
+        assert!(
+            !receiver
+                .try_iter()
+                .any(|(_, event)| matches!(event, Event::Error(_)))
+        );
+    }
     if test_files {
         let upload = directory.path().join("Résumé test.txt");
         std::fs::write(&upload, DROP_FILE).unwrap();
@@ -694,6 +772,16 @@ fn encrypted_apple_peer(drop_connection: bool, startup_failures: usize, test_fil
         .filter(|record| record["event_name"] == "session.connection.retry.scheduled")
         .count();
     assert_eq!(retry_records, startup_failures);
+    if canvas_change {
+        let events = |name: &str| {
+            log.lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["event_name"] == name)
+                .count()
+        };
+        assert_eq!(events("media.hevc.canvas.changed"), 2);
+        assert_eq!(events("media.hevc.canvas.mismatch"), 1);
+    }
     assert!(log.contains("media.hevc.first_frame"));
     assert!(log.contains("media.audio.first_frame"));
     assert!(log.contains("clipboard.received"));

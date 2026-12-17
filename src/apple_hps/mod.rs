@@ -44,6 +44,10 @@ use rtp::Assembler;
 
 pub const COUNTER_ENCODING: i32 = -26_500;
 
+/// How long decoded pictures may disagree with the Mac's canvas while a resolution
+/// change settles before the decoder, then the session, is treated as faulty.
+const CANVAS_MISMATCH_GRACE: Duration = Duration::from_secs(3);
+
 pub enum Frame {
     Software(Framebuffer),
     Gpu(Arc<crate::render::gpu::nvdec::Frame>),
@@ -164,6 +168,7 @@ pub struct Client {
     scaled: Extent,
     backing: Extent,
     encoded: Extent,
+    mismatch_since: Option<Instant>,
     early: VecDeque<Vec<u8>>,
     candidates: Vec<Packet>,
     candidate_bytes: usize,
@@ -396,6 +401,7 @@ impl Client {
             scaled,
             backing,
             encoded: canvas,
+            mismatch_since: None,
             early,
             candidates: Vec::new(),
             candidate_bytes: 0,
@@ -674,6 +680,53 @@ impl Client {
             .collect()
     }
 
+    /// Drops a picture whose size disagrees with the Mac's canvas. While a resolution
+    /// change settles, pictures can arrive in the old size or before the new canvas, so
+    /// only a persistent mismatch is a fault: first of a hardware decoder, which hands
+    /// over to software decoding, and then of the session.
+    fn canvas_mismatch(&mut self, size: Extent, hardware: bool, now: Instant) -> Result<()> {
+        let decoder = if hardware {
+            self.hardware
+                .as_ref()
+                .map_or("gpu", |decoder| decoder.name())
+        } else {
+            "libde265"
+        };
+        let Some(since) = self.mismatch_since else {
+            self.mismatch_since = Some(now);
+            self.scope.event(
+                "media.hevc.canvas.mismatch",
+                Level::Warn,
+                json!({
+                    "media.width":size.width,"media.height":size.height,
+                    "media.canvas.width":self.encoded.width,
+                    "media.canvas.height":self.encoded.height,
+                    "media.decoder":decoder,
+                }),
+            )?;
+            return self.recovery("decoded picture size differs from the Mac's canvas");
+        };
+        if now.saturating_duration_since(since) < CANVAS_MISMATCH_GRACE {
+            return self.recovery("decoded picture size differs from the Mac's canvas");
+        }
+        let message = format!(
+            "decoded picture {}x{} does not match the negotiated {}x{} canvas",
+            size.width, size.height, self.encoded.width, self.encoded.height
+        );
+        if !hardware || self.hardware.is_none() {
+            return Err(failed(message));
+        }
+        self.scope.event(
+            "media.hevc.hardware.fallback",
+            Level::Warn,
+            json!({"media.decoder":"libde265","error.message":message}),
+        )?;
+        self.hardware = None;
+        self.decoder = native_hevc::Decoder::new().map_err(failed)?;
+        self.mismatch_since = None;
+        self.recovery("hardware pictures did not match the Mac's canvas")
+    }
+
     pub fn poll(&mut self) -> Result<Option<Frame>> {
         let now = Instant::now();
         let stats_interval = if self.decoded == 0 { 3 } else { 60 };
@@ -688,7 +741,20 @@ impl Client {
         }
         for notice in self.channel.poll()? {
             match notice {
-                Notice::Canvas(size) => self.encoded = size,
+                Notice::Canvas(size) if size != self.encoded => {
+                    self.scope.event(
+                        "media.hevc.canvas.changed",
+                        Level::Info,
+                        json!({
+                            "media.width":size.width,"media.height":size.height,
+                            "media.previous.width":self.encoded.width,
+                            "media.previous.height":self.encoded.height,
+                        }),
+                    )?;
+                    self.encoded = size;
+                    self.recovery("Mac video canvas changed")?;
+                }
+                Notice::Canvas(_) => (),
                 Notice::Layout { scaled, backing } => {
                     let changed = self.backing != backing;
                     self.scaled = scaled;
@@ -872,11 +938,10 @@ impl Client {
                     for frame in frames {
                         let size = frame.size();
                         if size != self.encoded {
-                            return Err(failed(format!(
-                                "decoded picture {}x{} does not match the negotiated {}x{} canvas",
-                                size.width, size.height, self.encoded.width, self.encoded.height
-                            )));
+                            self.canvas_mismatch(size, matches!(&frame, Frame::Gpu(_)), now)?;
+                            continue;
                         }
+                        self.mismatch_since = None;
                         self.backing = size;
                         self.decoded += 1;
                         self.last_frame = now;

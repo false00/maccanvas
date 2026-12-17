@@ -232,6 +232,13 @@ impl Decoder {
         }
     }
 
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Nvdec(_) => Backend::Nvdec.name(),
+            Self::D3d11(_) => Backend::D3d11.name(),
+        }
+    }
+
     pub fn counter(&self) -> i32 {
         match self {
             Self::Nvdec(_) => 1,
@@ -355,6 +362,40 @@ pub fn adapters() -> Result<Vec<Adapter>> {
         output.push(information);
     }
     Ok(output)
+}
+
+/// A 1470x956 picture coded as 1472x960. Each visible edge has its own gray level.
+#[cfg(test)]
+const PADDED_SAMPLE: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/crates/native-hevc/tests/data/padded444_1470x956.hevc"
+));
+
+/// Checks the visible edges of [`PADDED_SAMPLE`], allowing GPU conversion rounding.
+#[cfg(test)]
+fn assert_padded_edges(rgba: &[u8]) {
+    const WIDTH: usize = 1470;
+    const HEIGHT: usize = 956;
+    assert_eq!(rgba.len(), WIDTH * HEIGHT * 4);
+    let check = |x: usize, y: usize, value: u8| {
+        let pixel = &rgba[(y * WIDTH + x) * 4..][..4];
+        assert!(
+            pixel[..3]
+                .iter()
+                .all(|channel| channel.abs_diff(value) <= 1)
+                && pixel[3] == 255,
+            "pixel ({x}, {y}) is {pixel:?}, expected gray {value}"
+        );
+    };
+    for x in 0..WIDTH {
+        check(x, 0, 32);
+        check(x, HEIGHT - 1, 235);
+    }
+    for y in 1..HEIGHT - 1 {
+        check(0, y, 64);
+        check(WIDTH / 2, y, 128);
+        check(WIDTH - 1, y, 192);
+    }
 }
 
 #[cfg(test)]

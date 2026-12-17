@@ -1,4 +1,4 @@
-param([string]$Ffmpeg = 'ffmpeg')
+param([string]$Ffmpeg = 'ffmpeg', [string[]]$Name)
 
 $ErrorActionPreference = 'Stop'
 $crate = Split-Path $PSScriptRoot -Parent
@@ -11,8 +11,11 @@ $fixtures = @(
     @{ Name = 'pattern444'; Width = 64; Height = 48; Frames = 1; Shift = 0; BFrames = 0; Range = 'full' },
     @{ Name = 'pattern420'; Width = 64; Height = 48; Frames = 7; Shift = 1; BFrames = 2; Range = 'full' },
     @{ Name = 'cropped420'; Width = 62; Height = 46; Frames = 1; Shift = 1; BFrames = 0; Range = 'limited' },
-    @{ Name = 'quadrants444_4k'; Width = 3840; Height = 2160; Frames = 1; Shift = 0; BFrames = 0; Range = 'full'; Quadrants = $true }
+    @{ Name = 'quadrants444_4k'; Width = 3840; Height = 2160; Frames = 1; Shift = 0; BFrames = 0; Range = 'full'; Quadrants = $true },
+    # A real Mac size that is coded as 1472x960 with a right and bottom conformance window.
+    @{ Name = 'padded444_1470x956'; Width = 1470; Height = 956; Frames = 1; Shift = 0; BFrames = 0; Range = 'full'; Edges = $true }
 )
+if ($Name) { $fixtures = @($fixtures | Where-Object { $Name -contains $_.Name }) }
 
 foreach ($fixture in $fixtures) {
     $raw = Join-Path $scratch ($fixture.Name + '.yuv')
@@ -20,6 +23,18 @@ foreach ($fixture in $fixtures) {
     try {
         for ($frame = 0; $frame -lt $fixture.Frames; $frame++) {
             for ($channel = 0; $channel -lt 3; $channel++) {
+                if ($fixture.Edges) {
+                    # Distinct luma on each visible edge exposes kept padding or a misplaced crop.
+                    $neutral = [byte[]](@(128) * $fixture.Width)
+                    $top = if ($channel -eq 0) { [byte[]](@(32) * $fixture.Width) } else { $neutral }
+                    $bottom = if ($channel -eq 0) { [byte[]](@(235) * $fixture.Width) } else { $neutral }
+                    $middle = if ($channel -eq 0) { [byte[]](@(64) + @(128) * ($fixture.Width - 2) + @(192)) } else { $neutral }
+                    for ($row = 0; $row -lt $fixture.Height; $row++) {
+                        $pixels = if ($row -eq 0) { $top } elseif ($row -eq $fixture.Height - 1) { $bottom } else { $middle }
+                        $stream.Write($pixels, 0, $pixels.Length)
+                    }
+                    continue
+                }
                 if ($fixture.Quadrants) {
                     # Full-range BT.709 red, green, blue, white, rounded to YCbCr8.
                     $topLeft = @(54, 99, 255)

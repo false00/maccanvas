@@ -7,6 +7,7 @@ use std::{
     sync::Arc,
 };
 
+use native_hevc::{Region, Sequence};
 use windows::{
     Win32::{
         Foundation::HMODULE,
@@ -38,6 +39,8 @@ unsafe extern "C" {
         converter: *mut c_void,
         texture: *mut c_void,
         subresource: u32,
+        left: u32,
+        top: u32,
         width: u32,
         height: u32,
         full_range: i32,
@@ -96,13 +99,99 @@ impl Drop for Converter {
     }
 }
 
+/// The display aperture the decoder reports for its surfaces, if any.
+fn display_aperture(output: &IMFMediaType) -> Result<Option<Region>> {
+    for key in [&MF_MT_MINIMUM_DISPLAY_APERTURE, &MF_MT_GEOMETRIC_APERTURE] {
+        let mut area = [0; 16];
+        let mut length = 0;
+        match unsafe { output.GetBlob(key, &mut area, Some(&mut length)) } {
+            Ok(()) if length == 16 => return video_area(&area).map(Some),
+            Ok(()) => {
+                return Err(Error::Display(
+                    "D3D11 HEVC: the decoder reported a malformed display aperture".into(),
+                ));
+            }
+            Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => (),
+            Err(error) => return Err(native(error)),
+        }
+    }
+    Ok(None)
+}
+
+/// Parses an `MFVideoArea`. Fractional offsets would need resampling, so they are rejected.
+fn video_area(area: &[u8; 16]) -> Result<Region> {
+    let fraction = |at: usize| u16::from_le_bytes([area[at], area[at + 1]]);
+    let offset = |at: usize| u32::try_from(i16::from_le_bytes([area[at], area[at + 1]])).ok();
+    let size = |at: usize| {
+        u32::try_from(i32::from_le_bytes([
+            area[at],
+            area[at + 1],
+            area[at + 2],
+            area[at + 3],
+        ]))
+        .ok()
+        .filter(|&size| size != 0)
+    };
+    match (
+        fraction(0),
+        fraction(4),
+        offset(2),
+        offset(6),
+        size(8),
+        size(12),
+    ) {
+        (0, 0, Some(left), Some(top), Some(width), Some(height)) => Ok(Region {
+            left,
+            top,
+            width,
+            height,
+        }),
+        _ => Err(Error::Display(
+            "D3D11 HEVC: the decoder reported an unusable display aperture".into(),
+        )),
+    }
+}
+
+/// Locates the visible picture inside a decoded surface. Decoders may report a display
+/// aperture, crop their surfaces, or keep the coded padding below and right of the picture.
+fn visible_region(surface: Extent, sequence: Sequence, aperture: Option<Region>) -> Result<Region> {
+    let visible = sequence.visible;
+    let region = match aperture {
+        Some(area) if (area.width, area.height) == (visible.width, visible.height) => area,
+        _ if (surface.width, surface.height) == (visible.width, visible.height) => Region {
+            left: 0,
+            top: 0,
+            ..visible
+        },
+        _ if surface.width >= sequence.coded_width && surface.height >= sequence.coded_height => {
+            visible
+        }
+        _ => {
+            return Err(Error::Display(
+                "D3D11 HEVC: the decoded surface is smaller than the stream's pictures".into(),
+            ));
+        }
+    };
+    if u64::from(region.left) + u64::from(region.width) > u64::from(surface.width)
+        || u64::from(region.top) + u64::from(region.height) > u64::from(surface.height)
+    {
+        return Err(Error::Display(
+            "D3D11 HEVC: the visible picture lies outside the decoded surface".into(),
+        ));
+    }
+    Ok(region)
+}
+
 pub struct Decoder {
     transform: IMFTransform,
     activation: IMFActivate,
     converter: Converter,
     _manager: IMFDXGIDeviceManager,
     _device: ID3D11Device,
-    size: Extent,
+    /// Decoded surface size, which can include coded padding.
+    surface: Extent,
+    sequence: Option<Sequence>,
+    aperture: Option<Region>,
     full_range: bool,
     verified: bool,
     _runtime: Runtime,
@@ -232,7 +321,9 @@ impl Decoder {
             converter,
             _manager: manager,
             _device: device,
-            size,
+            surface: size,
+            sequence: None,
+            aperture: None,
             full_range: true,
             verified: false,
             _runtime: runtime,
@@ -244,6 +335,12 @@ impl Decoder {
             return Err(Error::Display(
                 "D3D11 HEVC input exceeds its size limit".into(),
             ));
+        }
+        // The SPS conformance window locates the visible picture inside each surface.
+        if let Some(sequence) = native_hevc::inspect(data, self.sequence.is_some())
+            .map_err(|error| Error::Display(format!("D3D11 HEVC: {error}")))?
+        {
+            self.sequence = Some(sequence);
         }
         unsafe {
             let buffer = MFCreateMemoryBuffer(data.len() as u32).map_err(native)?;
@@ -296,7 +393,8 @@ impl Decoder {
                     .SetOutputType(0, &output, 0)
                     .map_err(native)?;
                 let dimensions = output.GetUINT64(&MF_MT_FRAME_SIZE).map_err(native)?;
-                self.size = Extent::new((dimensions >> 32) as u32, dimensions as u32)?;
+                self.surface = Extent::new((dimensions >> 32) as u32, dimensions as u32)?;
+                self.aperture = display_aperture(&output)?;
                 self.full_range = output
                     .GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
                     .unwrap_or(MFNominalRange_0_255.0 as u32)
@@ -340,6 +438,10 @@ impl Decoder {
             let sample = sample.ok_or_else(|| {
                 Error::Display("The hardware decoder returned no video surface".into())
             })?;
+            let sequence = self.sequence.ok_or_else(|| {
+                Error::Display("The hardware decoder produced a picture before its SPS".into())
+            })?;
+            let region = visible_region(self.surface, sequence, self.aperture)?;
             unsafe {
                 let dxgi: IMFDXGIBuffer = sample
                     .GetBufferByIndex(0)
@@ -355,8 +457,10 @@ impl Decoder {
                     self.converter.0.as_ptr(),
                     texture.as_raw(),
                     dxgi.GetSubresourceIndex().map_err(native)?,
-                    self.size.width,
-                    self.size.height,
+                    region.left,
+                    region.top,
+                    region.width,
+                    region.height,
                     i32::from(self.full_range),
                     sample.as_raw(),
                     error.as_mut_ptr(),
@@ -386,6 +490,116 @@ impl Drop for Decoder {
 
 #[cfg(test)]
 mod tests {
+    use native_hevc::{Region, Sequence};
+
+    use crate::geometry::Extent;
+
+    const VISIBLE: Region = Region {
+        left: 0,
+        top: 0,
+        width: 1470,
+        height: 956,
+    };
+
+    fn padded(visible: Region) -> Sequence {
+        Sequence {
+            coded_width: 1472,
+            coded_height: 960,
+            visible,
+        }
+    }
+
+    #[test]
+    fn visible_region_follows_apertures_cropped_surfaces_and_coded_padding() {
+        use super::visible_region as region;
+        let surface = Extent::new(1472, 960).unwrap();
+        assert_eq!(region(surface, padded(VISIBLE), None).unwrap(), VISIBLE);
+        let offset = Region {
+            left: 2,
+            top: 4,
+            ..VISIBLE
+        };
+        assert_eq!(region(surface, padded(offset), None).unwrap(), offset);
+        // A decoder that already cropped its surfaces shows the whole surface.
+        let cropped = Extent::new(1470, 956).unwrap();
+        assert_eq!(region(cropped, padded(offset), None).unwrap(), VISIBLE);
+        assert_eq!(
+            region(surface, padded(VISIBLE), Some(offset)).unwrap(),
+            offset
+        );
+        // An aperture that includes the coded padding contradicts the SPS and is ignored.
+        let whole = Region {
+            width: 1472,
+            height: 960,
+            ..VISIBLE
+        };
+        assert_eq!(
+            region(surface, padded(VISIBLE), Some(whole)).unwrap(),
+            VISIBLE
+        );
+        let small = Extent::new(1471, 960).unwrap();
+        assert!(region(small, padded(VISIBLE), None).is_err());
+        let outside = Region { left: 3, ..VISIBLE };
+        assert!(region(surface, padded(VISIBLE), Some(outside)).is_err());
+    }
+
+    #[test]
+    fn display_apertures_must_use_whole_samples_inside_the_surface() {
+        let area = |fractions: [u16; 2], left: i16, top: i16, width: i32, height: i32| {
+            let mut bytes = [0; 16];
+            bytes[0..2].copy_from_slice(&fractions[0].to_le_bytes());
+            bytes[2..4].copy_from_slice(&left.to_le_bytes());
+            bytes[4..6].copy_from_slice(&fractions[1].to_le_bytes());
+            bytes[6..8].copy_from_slice(&top.to_le_bytes());
+            bytes[8..12].copy_from_slice(&width.to_le_bytes());
+            bytes[12..16].copy_from_slice(&height.to_le_bytes());
+            super::video_area(&bytes)
+        };
+        assert_eq!(
+            area([0, 0], 2, 4, 1470, 956).unwrap(),
+            Region {
+                left: 2,
+                top: 4,
+                ..VISIBLE
+            }
+        );
+        for invalid in [
+            area([1, 0], 0, 0, 1470, 956),
+            area([0, 0x8000], 0, 0, 1470, 956),
+            area([0, 0], -1, 0, 1470, 956),
+            area([0, 0], 0, -1, 1470, 956),
+            area([0, 0], 0, 0, 0, 956),
+            area([0, 0], 0, 0, 1470, -956),
+        ] {
+            assert!(invalid.is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "manual integrated GPU check of a padded picture's display window"]
+    fn integrated_gpu_crops_padded_pictures_to_their_display_window() {
+        let adapter = super::super::adapters()
+            .unwrap()
+            .into_iter()
+            .find(|adapter| matches!(adapter.vendor_id, 0x8086 | 0x1002))
+            .expect("Intel or AMD adapter");
+        let mut decoder = super::Decoder::new(
+            adapter.index,
+            crate::geometry::Extent::new(1470, 956).unwrap(),
+        )
+        .unwrap();
+        for timestamp in [1, 2] {
+            let mut frames = decoder
+                .push(super::super::PADDED_SAMPLE, timestamp)
+                .unwrap();
+            frames.extend(decoder.drain().unwrap());
+            assert_eq!(frames.len(), 1);
+            assert_eq!((frames[0].size.width, frames[0].size.height), (1470, 956));
+            super::super::assert_padded_edges(&frames[0].read_rgba().unwrap());
+            decoder.reset().unwrap();
+        }
+    }
+
     #[test]
     #[ignore = "manual integrated GPU decode and pixel-conformance check"]
     fn integrated_gpu_preserves_real_444_pixels_and_recovery() {

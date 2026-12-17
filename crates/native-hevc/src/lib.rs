@@ -26,6 +26,7 @@ use std::{
     ptr::NonNull,
 };
 
+pub use annex_b::{Region, Sequence};
 pub use error::{Error, Result};
 
 pub const MAX_DIMENSION: u32 = 8192;
@@ -33,6 +34,13 @@ pub const MAX_PIXELS: u64 = 16_777_216;
 pub const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
 const MAX_OUTPUT_FRAMES: usize = 256;
+
+/// Validates an access unit as [`Decoder::push`] does, without decoding it, and
+/// returns the geometry of its last SPS. `has_sps` reports whether an earlier
+/// unit of the same stream carried an SPS.
+pub fn inspect(annex_b: &[u8], has_sps: bool) -> Result<Option<Sequence>> {
+    annex_b::validate(annex_b, has_sps).map(|batch| batch.sequence)
+}
 
 /// An owned, tightly packed, display-oriented RGBA8 image.
 #[derive(Debug, Clone, PartialEq, Eq)]

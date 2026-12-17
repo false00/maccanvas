@@ -41,10 +41,12 @@ passing it to native code. Native buffer allocation independently enforces the
 image bounds. Nonfatal preflight rejection does not mutate decoder state.
 Native errors and warnings fail explicitly and poison the decoder.
 
-API: native_hevc::{Decoder, DecodedFrame, Error, Result}
+API: native_hevc::{Decoder, DecodedFrame, Error, Result, inspect, Region, Sequence}
 Decoder::new() -> Result<Decoder>
 Decoder::push(&mut self, annex_b: &[u8], pts: i64) -> Result<Vec<DecodedFrame>>
 Decoder::flush(&mut self) -> Result<Vec<DecodedFrame>>
+inspect(annex_b: &[u8], has_sps: bool) -> Result<Option<Sequence>> validates
+without decoding and returns the last SPS's coded size and conformance window.
 DecodedFrame: pts: i64, width: u32, height: u32, rgba: Vec<u8>
 Output: tightly packed full-range BT.709 RGBA8, alpha 255, 8-bit 4:4:4/4:2:0
 input, nearest-neighbor chroma upsampling. Limited-range VUI input is expanded.

@@ -201,6 +201,35 @@ fn decodes_cropped_limited_range_420_to_full_range_rgba() {
 }
 
 #[test]
+fn padded_444_keeps_only_its_visible_edges() {
+    let sample = include_bytes!(r"data\padded444_1470x956.hevc");
+    let sequence = native_hevc::inspect(sample, false).unwrap().unwrap();
+    assert_eq!((sequence.coded_width, sequence.coded_height), (1472, 960));
+    let mut decoder = Decoder::new().unwrap();
+    let mut frames = decoder.push(sample, 9).unwrap();
+    frames.extend(decoder.flush().unwrap());
+    assert_eq!(frames.len(), 1);
+    let frame = &frames[0];
+    assert_eq!((frame.width, frame.height), (1470, 956));
+    let gray = |x: u32, y: u32| {
+        let offset = ((y * 1470 + x) * 4) as usize;
+        let pixel = &frame.rgba[offset..offset + 4];
+        assert!(pixel[..3].iter().all(|&channel| channel == pixel[0]) && pixel[3] == 255);
+        pixel[0]
+    };
+    for x in 0..1470 {
+        assert_eq!((gray(x, 0), gray(x, 955)), (32, 235), "column {x}");
+    }
+    for y in 1..955 {
+        assert_eq!(
+            (gray(0, y), gray(735, y), gray(1469, y)),
+            (64, 128, 192),
+            "row {y}"
+        );
+    }
+}
+
+#[test]
 fn parameter_sets_without_a_picture_are_not_a_decode_failure() {
     let sets: Vec<&[u8]> = nals(REXT_444)
         .into_iter()

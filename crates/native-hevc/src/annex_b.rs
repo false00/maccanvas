@@ -7,6 +7,26 @@ pub struct Batch<'a> {
     pub nals: Vec<&'a [u8]>,
     pub pictures: u64,
     pub has_sps: bool,
+    /// Geometry of the last SPS in this batch.
+    pub sequence: Option<Sequence>,
+}
+
+/// Picture geometry declared by an SPS, in luma samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sequence {
+    pub coded_width: u32,
+    pub coded_height: u32,
+    /// The conformance window: the part of each coded picture meant for display.
+    pub visible: Region,
+}
+
+/// A rectangle of luma samples.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    pub left: u32,
+    pub top: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
 pub fn validate(input: &[u8], has_sps: bool) -> Result<Batch<'_>> {
@@ -25,6 +45,7 @@ pub fn validate(input: &[u8], has_sps: bool) -> Result<Batch<'_>> {
         nals: Vec::new(),
         pictures: 0,
         has_sps,
+        sequence: None,
     };
     let mut cursor = first + 3;
     loop {
@@ -62,7 +83,7 @@ pub fn validate(input: &[u8], has_sps: bool) -> Result<Batch<'_>> {
                     return Err(Error::ResourceLimit("parameter set exceeds 64 KiB"));
                 }
                 if kind == 33 {
-                    validate_sps(&nal[2..])?;
+                    batch.sequence = Some(validate_sps(&nal[2..])?);
                     batch.has_sps = true;
                 }
             }
@@ -90,7 +111,7 @@ fn start_code(bytes: &[u8]) -> Option<usize> {
 
 // Inspect the SPS before it reaches native code, including before native CTB/DPB
 // allocations. The native image allocator independently enforces the same bounds.
-fn validate_sps(ebsp: &[u8]) -> Result<()> {
+fn validate_sps(ebsp: &[u8]) -> Result<Sequence> {
     let mut bits = Bits::new(ebsp);
     bits.skip(4)?;
     let sublayers = bits.read(3)? as usize;
@@ -131,6 +152,12 @@ fn validate_sps(ebsp: &[u8]) -> Result<()> {
     let width = bits.ue()?;
     let height = bits.ue()?;
     validate_dimensions(width, height)?;
+    let mut visible = Region {
+        left: 0,
+        top: 0,
+        width,
+        height,
+    };
     if bits.read(1)? != 0 {
         let left = bits.ue()?;
         let right = bits.ue()?;
@@ -140,14 +167,26 @@ fn validate_sps(ebsp: &[u8]) -> Result<()> {
         let horizontal = left.checked_add(right).and_then(|v| v.checked_mul(unit));
         let vertical = top.checked_add(bottom).and_then(|v| v.checked_mul(unit));
         match (horizontal, vertical) {
-            (Some(x), Some(y)) if x < width && y < height => {}
+            // Both sums are below the coded size, so neither offset can overflow.
+            (Some(x), Some(y)) if x < width && y < height => {
+                visible = Region {
+                    left: left * unit,
+                    top: top * unit,
+                    width: width - x,
+                    height: height - y,
+                };
+            }
             _ => return Err(Error::InvalidInput("invalid SPS conformance window")),
         }
     }
     let luma = bits.ue()?.checked_add(8);
     let chroma = bits.ue()?.checked_add(8);
     match (luma, chroma) {
-        (Some(8), Some(8)) => Ok(()),
+        (Some(8), Some(8)) => Ok(Sequence {
+            coded_width: width,
+            coded_height: height,
+            visible,
+        }),
         (Some(luma), Some(chroma)) => Err(Error::UnsupportedBitDepth { luma, chroma }),
         _ => Err(Error::InvalidInput("invalid SPS bit depth")),
     }
@@ -371,6 +410,48 @@ mod tests {
             validate(&sps(64, 48, 2, 0, None, 0), false),
             Err(Error::UnsupportedChroma(2))
         ));
+    }
+
+    #[test]
+    fn reports_the_conformance_window_in_luma_samples() {
+        let geometry = |crop, chroma| {
+            validate(&sps(64, 48, chroma, 0, crop, 0), false)
+                .unwrap()
+                .sequence
+                .unwrap()
+        };
+        // 4:2:0 offsets count chroma samples, which span two luma samples each.
+        assert_eq!(
+            geometry(Some([1, 2, 0, 3]), 1),
+            Sequence {
+                coded_width: 64,
+                coded_height: 48,
+                visible: Region {
+                    left: 2,
+                    top: 0,
+                    width: 58,
+                    height: 42
+                },
+            }
+        );
+        assert_eq!(
+            geometry(Some([0, 2, 1, 4]), 3).visible,
+            Region {
+                left: 0,
+                top: 1,
+                width: 62,
+                height: 43
+            }
+        );
+        assert_eq!(
+            geometry(None, 3).visible,
+            Region {
+                left: 0,
+                top: 0,
+                width: 64,
+                height: 48
+            }
+        );
     }
 
     #[test]

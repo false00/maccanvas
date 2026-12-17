@@ -171,6 +171,27 @@ impl Drop for Frame {
 #[cfg(test)]
 mod tests {
     #[test]
+    #[ignore = "manual NVIDIA check of a padded picture's display window"]
+    fn nvidia_gpu_crops_padded_pictures_to_their_display_window() {
+        let adapter = super::super::adapters()
+            .unwrap()
+            .into_iter()
+            .find(|adapter| adapter.vendor_id == 0x10de)
+            .expect("NVIDIA adapter");
+        let mut decoder = super::Decoder::new(adapter.index).unwrap();
+        for timestamp in [1, 2] {
+            let mut frames = decoder
+                .push(super::super::PADDED_SAMPLE, timestamp)
+                .unwrap();
+            frames.extend(decoder.drain().unwrap());
+            assert_eq!(frames.len(), 1);
+            assert_eq!((frames[0].size.width, frames[0].size.height), (1470, 956));
+            super::super::assert_padded_edges(&frames[0].read_rgba().unwrap());
+            decoder.reset().unwrap();
+        }
+    }
+
+    #[test]
     #[ignore = "manual NVIDIA unsupported-format fallback check"]
     fn unsupported_chroma_is_rejected_for_software_fallback() {
         let adapter = super::super::adapters()
