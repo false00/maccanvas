@@ -802,7 +802,22 @@ fn encrypted_apple_peer(
         assert_eq!(events("media.hevc.canvas.changed"), 2);
         assert_eq!(events("media.hevc.canvas.mismatch"), 1);
         assert_eq!(events("media.audio.source.changed"), 1);
-        assert_eq!(events("media.audio.failed"), 0);
+        // Runners without an audio device fail playback at startup. The Mac's new
+        // audio stream must keep working once the viewer has switched to it.
+        let names: Vec<_> = log
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .map(|record| record["event_name"].as_str().unwrap_or_default().to_owned())
+            .collect();
+        let switched = names
+            .iter()
+            .position(|name| name == "media.audio.source.changed")
+            .unwrap();
+        assert!(
+            !names[switched..]
+                .iter()
+                .any(|name| name == "media.audio.failed")
+        );
     }
     assert!(log.contains("media.hevc.first_frame"));
     assert!(log.contains("media.audio.first_frame"));
