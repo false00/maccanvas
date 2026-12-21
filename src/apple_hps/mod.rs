@@ -275,7 +275,7 @@ impl Client {
         scope.critical(
             "media.hevc.control.ready",
             Level::Info,
-            json!({"network.encrypted":true,"media.physical.width":info.size.width,"media.physical.height":info.size.height}),
+            json!({"network.encrypted":true,"media.physical.width":info.size.width,"media.physical.height":info.size.height,"input.scroll.precise":channel.precise_scroll()}),
         )?;
         audio_settings.validate()?;
         let mut audio_pending = VecDeque::new();
@@ -739,6 +739,7 @@ impl Client {
             }))?;
             self.last_stats = now;
         }
+        self.channel.tick_scroll(self.backing)?;
         for notice in self.channel.poll()? {
             match notice {
                 Notice::Canvas(size) if size != self.encoded => {

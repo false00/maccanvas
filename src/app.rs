@@ -65,7 +65,7 @@ struct State {
     audit: Scope,
     audit_reported: bool,
     audio_install: Option<mpsc::Receiver<Result<PathBuf>>>,
-    audio_persist_at: Option<Instant>,
+    settings_persist_at: Option<Instant>,
     audio_restart: bool,
     network_logged: Instant,
     clipboard: native::Watcher,
@@ -85,7 +85,6 @@ struct State {
     remote_drag_name: Option<String>,
     pointer: (u16, u16),
     pending_pointer: Option<(u16, u16)>,
-    scroll: input::ScrollAccumulator,
     scroll_scale: input::ScrollScale,
     keys: HashMap<String, u32>,
     modifiers: [bool; 4],
@@ -114,6 +113,7 @@ impl State {
         self.audit.event("configuration.saved", Level::Info, json!({
             "profile.count":self.settings.profiles.len(), "ui.sidebar_open":self.settings.sidebar_open,
             "ui.show_fps":self.settings.show_fps, "input.ctrl_as_command":self.settings.ctrl_as_command,
+            "input.scroll_speed_percent":self.settings.scroll_speed_percent,
             "rfb.streaming":self.settings.streaming,
             "audio.playback":self.settings.audio,
         }))
@@ -141,7 +141,6 @@ impl State {
     fn release(&mut self) -> Result<()> {
         self.pending_pointer = None;
         self.remote_drag_name = None;
-        self.scroll.clear();
         let keys: Vec<_> = self.keys.drain().map(|(_, value)| value).collect();
         let modifiers = std::mem::take(&mut self.modifiers);
         let buttons = std::mem::take(&mut self.buttons);
@@ -171,19 +170,6 @@ impl State {
                 x: self.pointer.0,
                 y: self.pointer.1,
                 buttons: 0,
-            })?;
-        }
-        Ok(())
-    }
-
-    fn flush_scroll(&mut self) -> Result<()> {
-        let steps = self.scroll.drain();
-        if !steps.is_empty() {
-            self.send(Command::Scroll {
-                x: self.pointer.0,
-                y: self.pointer.1,
-                buttons: self.buttons,
-                steps,
             })?;
         }
         Ok(())
@@ -1081,10 +1067,10 @@ fn tick_audio(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     let result = {
         let mut state = state.borrow_mut();
         if state
-            .audio_persist_at
+            .settings_persist_at
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            state.audio_persist_at = None;
+            state.settings_persist_at = None;
             state.persist()?;
         }
         match state.audio_install.as_ref().map(mpsc::Receiver::try_recv) {
@@ -1301,6 +1287,7 @@ pub fn run(
     app.set_motion_enabled(theme::motion_enabled()?);
     app.set_glass_enabled(theme::glass_enabled()?);
     app.set_ctrl_as_command(settings.ctrl_as_command);
+    app.set_scroll_speed(f32::from(settings.scroll_speed_percent));
     app.set_sidebar_open(settings.sidebar_open || settings.profiles.is_empty());
     app.set_show_fps(settings.show_fps);
     app.set_clipboard_shared(settings.clipboard_for(settings.streaming.encoding.is_hevc()));
@@ -1361,7 +1348,7 @@ pub fn run(
         audit,
         audit_reported: false,
         audio_install: None,
-        audio_persist_at: None,
+        settings_persist_at: None,
         audio_restart: false,
         network_logged: Instant::now(),
         clipboard: native::Watcher::default(),
@@ -1381,7 +1368,6 @@ pub fn run(
         remote_drag_name: None,
         pointer: (0, 0),
         pending_pointer: None,
-        scroll: input::ScrollAccumulator::default(),
         scroll_scale: input::ScrollScale::system()?,
         keys: HashMap::new(),
         modifiers: [false; 4],
@@ -1854,6 +1840,23 @@ pub fn run(
         }
     });
     let weak = app.as_weak();
+    let scroll_speed_state = state.clone();
+    app.on_scroll_speed_changed(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let result = (|| -> Result<()> {
+            let percent = input::validate_scroll_speed(app.get_scroll_speed().round() as u16)?;
+            let mut state = scroll_speed_state.borrow_mut();
+            if state.settings.scroll_speed_percent != percent {
+                state.settings.scroll_speed_percent = percent;
+                state.settings_persist_at = Some(Instant::now() + Duration::from_millis(300));
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            notify(&app, error);
+        }
+    });
+    let weak = app.as_weak();
     let layout_state = state.clone();
     app.on_canvas_resized(move || {
         if let Some(app) = weak.upgrade()
@@ -1965,13 +1968,11 @@ pub fn run(
             };
             state.flush_pointer()?;
             state.pointer = (x, y);
-            let scale = if state.session.as_ref().is_some_and(Session::uses_hevc) {
-                state.scroll_scale.for_macos()
-            } else {
-                state.scroll_scale
-            };
-            state.scroll.add(event.delta_x, event.delta_y, scale)?;
-            state.flush_scroll()
+            let input = state
+                .scroll_scale
+                .with_speed(state.settings.scroll_speed_percent)
+                .input(x, y, state.buttons, event.delta_x, event.delta_y)?;
+            state.send(Command::Wheel(input))
         })();
         if let Err(error) = result {
             notify(&app, error);
@@ -2070,7 +2071,7 @@ pub fn run(
             settings.validate()?;
             let mut state = audio_state.borrow_mut();
             state.settings.audio = settings;
-            state.audio_persist_at = Some(Instant::now() + Duration::from_millis(300));
+            state.settings_persist_at = Some(Instant::now() + Duration::from_millis(300));
             if let Some(session) = &state.session
                 && session.uses_hevc()
             {
@@ -2319,7 +2320,6 @@ pub fn run(
                 if app.get_connected() {
                     let mut state = timer_state.borrow_mut();
                     state.flush_pointer()?;
-                    state.flush_scroll()?;
                 }
                 let mut state = timer_state.borrow_mut();
                 let now = Instant::now();
@@ -2390,8 +2390,8 @@ pub fn run(
     );
     app.run()
         .map_err(|error| Error::Display(error.to_string()))?;
-    let save_audio = state.borrow_mut().audio_persist_at.take().is_some();
-    if save_audio {
+    let save_pending = state.borrow_mut().settings_persist_at.take().is_some();
+    if save_pending {
         state.borrow().persist()?;
     }
     state.borrow_mut().files.stop(&app);

@@ -22,7 +22,7 @@ One portable viewer. No extra DLLs or subscription.
 - **HEVC performance modes:** Apple's H.265 stream at up to 30 or 60 FPS, with encrypted control/video, a custom bitrate ceiling, Windows-selected GPU decoding, and a bundled native fallback.
 - **Mac audio:** optional HEVC-session playback through your Windows output, with local volume and mute controls.
 - **Quality controls:** lossless VNC and JPEG options, maximum update rate, and a VNC bandwidth target, with an in-app comparison guide.
-- **Familiar controls:** mouse, keyboard, Windows-sensitive scrolling, full screen, and optional Ctrl-to-Command shortcuts.
+- **Familiar controls:** mouse, keyboard, smooth Windows-sensitive scrolling with an adjustable Mac scroll speed, full screen, and optional Ctrl-to-Command shortcuts.
 - **Glass-inspired appearance:** black/charcoal in dark mode, Apple-style whites and grays in light mode, and system-blue controls. Follows Windows appearance preferences.
 - **Easy updates:** checks the official release on launch and prompts before a verified, one-click update and restart.
 - **Clipboard and files:** text, links, images, rich text, and file drag and drop in High Performance mode, plus opt-in VNC text sharing and verified SFTP transfers.
@@ -74,6 +74,22 @@ If necessary, use your macOS short username.
 
 Use a VPN for internet access. **Never expose port 5900 publicly.** Standard
 Mac VNC screen and input traffic is not encrypted, even with Mac account login.
+
+## Scrolling
+
+Each mouse-wheel notch follows **Lines to scroll at a time** in Windows
+**Settings → Bluetooth & devices → Mouse**; **One screen at a time** sends a
+20-line burst. If the Mac scrolls too far or not far enough, drag the
+**Mac scroll speed** slider in the sidebar or type an exact percentage from 1%
+to 500% (100% matches Windows; **Reset** returns to it). It applies immediately
+to standard VNC and High Performance sessions without changing scrolling in
+other Windows apps.
+
+In High Performance sessions, MacCanvas uses the Mac's own precise scrolling
+when the Mac offers it: each wheel notch glides over about a tenth of a second,
+and precision-touchpad scrolling reaches Mac apps as a trackpad gesture.
+Standard VNC, and Macs without precise scrolling, receive evenly paced wheel
+steps instead.
 
 ## Quality and statistics
 

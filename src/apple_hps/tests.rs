@@ -399,8 +399,14 @@ fn encrypted_apple_peer(
         let mut pointer = false;
         let mut key = false;
         let mut wheel = Vec::new();
+        let mut precise = Vec::new();
         let mut clipboard_sent = false;
-        while !(pointer && key && wheel.len() == 10 && clipboard_sent) {
+        while !(pointer
+            && key
+            && wheel.len() == 10
+            && clipboard_sent
+            && precise.iter().sum::<i32>() == 36)
+        {
             let message = read_record(&mut socket, &mut cipher);
             match message.first() {
                 Some(0x15) if message.get(3) == Some(&1) => {
@@ -455,10 +461,23 @@ fn encrypted_apple_peer(
                     assert_eq!(message, [4, 0, 0, 0, 0, 0, 0xff, 0xeb]);
                     key = true;
                 }
+                Some(0x17) => {
+                    assert_eq!(message.len(), 58);
+                    assert_eq!(&message[..8], &[0x17, 0, 0, 54, 0, 1, 0, 11]);
+                    // A wheel notch glides vertically, continuous and outside any gesture.
+                    assert_eq!(&message[26..30], &[0; 4]);
+                    assert_eq!(
+                        &message[38..54],
+                        &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+                    );
+                    assert_eq!(&message[54..], &[0, 32, 0, 24]);
+                    precise.push(i32::from_be_bytes(message[30..34].try_into().unwrap()));
+                }
                 _ => (),
             }
         }
         assert_eq!(wheel, [10, 2, 10, 2, 10, 2, 34, 2, 34, 2]);
+        assert!(precise.len() > 1, "a notch must glide: {precise:?}");
         video_socket.set_nonblocking(true).unwrap();
         let mut keepalive = [0; 4];
         loop {
@@ -671,6 +690,16 @@ fn encrypted_apple_peer(
             keysym: 0xffeb,
             down: false,
         })
+        .unwrap();
+    session
+        .send(Command::Wheel(crate::input::ScrollInput {
+            x: 32,
+            y: 24,
+            buttons: 0,
+            horizontal: 0.0,
+            vertical: 3.0,
+            notched: true,
+        }))
         .unwrap();
     received.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(!session.is_closed());
@@ -965,6 +994,49 @@ fn exchange_files(socket: &mut std::net::TcpStream, cipher: &mut Records) {
     socket
         .write_all(&cipher.encrypt(&response).unwrap())
         .unwrap();
+}
+
+#[test]
+fn precise_scroll_events_use_apples_layout_and_need_the_advertised_command() {
+    let mut field = vec![0; 22];
+    // The command bitmap a macOS 26 Mac sends, as other viewers have measured it.
+    field[6..11].copy_from_slice(&[0xbf, 0xf6, 0xe7, 0x2f, 0xec]);
+    assert!(super::control::accepts(&field, 0x17));
+    assert!(!super::control::accepts(&field, 0x13));
+    assert!(!super::control::accepts(&field[..21], 0x17));
+    field[8] = 0xe6;
+    assert!(!super::control::accepts(&field, 0x17));
+
+    let message = super::control::scroll_wheel(
+        crate::input::ScrollOutput {
+            x: 900,
+            y: 24,
+            buttons: 0,
+            horizontal: -40,
+            vertical: 25,
+            phase: crate::input::ScrollPhase::Began,
+        },
+        crate::geometry::Extent::new(640, 480).unwrap(),
+    );
+    let expected = [
+        &[0x17, 0, 0, 54, 0, 1, 0, 11][..],
+        &(-4_i16).to_be_bytes(),
+        &2_i16.to_be_bytes(),
+        &[0; 2],
+        &(-262_144_i32).to_be_bytes(),
+        &163_840_i32.to_be_bytes(),
+        &[0; 4],
+        &(-40_i32).to_be_bytes(),
+        &25_i32.to_be_bytes(),
+        &[0; 4],
+        &1_u32.to_be_bytes(),
+        &[0; 8],
+        &2_u32.to_be_bytes(),
+        &639_u16.to_be_bytes(),
+        &24_u16.to_be_bytes(),
+    ]
+    .concat();
+    assert_eq!(message.as_slice(), expected.as_slice());
 }
 
 #[test]

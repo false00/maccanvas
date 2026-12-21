@@ -68,6 +68,7 @@ export component App inherits Window {
     in-out property <bool> use-saved: false;
     in property <bool> has-saved: false;
     in-out property <bool> ctrl-as-command: true;
+    in-out property <float> scroll-speed: 100;
     in property <bool> dark-theme: false;
     in property <bool> motion-enabled: true;
     in property <bool> glass-enabled: true;
@@ -188,6 +189,7 @@ export component App inherits Window {
     callback quick-connect(int);
     callback filter-machines();
     callback save-preferences();
+    callback scroll-speed-changed();
     callback quality-changed();
     callback apply-streaming();
     callback audio-changed();
@@ -244,6 +246,10 @@ export component App inherits Window {
     changed use-saved => { root.username = ""; root.password = ""; }
     changed files-use-saved => { root.files-username = ""; root.files-password = ""; }
     focus-canvas => { remote-focus.focus(); }
+    function set-scroll-speed(percent: float) {
+        root.scroll-speed = clamp(round(percent), 1, 500);
+        root.scroll-speed-changed();
+    }
 
     background: root.dark-theme ? #000000 : #f2f2f7;
     property <color> panel: root.dark-theme ? #1c1c1e : #ffffff;
@@ -411,6 +417,7 @@ export component App inherits Window {
                                         text: root.has-saved ? "Replace saved login after connecting" : "Save login in Credential Manager";
                                         checked <=> root.remember-password; enabled: !root.connected && !root.connecting;
                                     }
+                                    if root.remember-password : Text { text: "Using a saved login always requires Windows Hello."; color: root.muted; font-size: 11px; wrap: word-wrap; }
                                     if root.has-saved : Button {
                                         text: "Use Hello-protected saved login";
                                         enabled: !root.connected && !root.connecting;
@@ -436,9 +443,36 @@ export component App inherits Window {
                                 }
                             }
                             Rectangle { height: 1px; background: root.outline; }
+                            Caption { text: "KEYBOARD & MOUSE"; color: root.muted; }
                             CheckBox { text: "Ctrl shortcuts act as Command"; checked <=> root.ctrl-as-command; toggled => { root.save-preferences(); } }
-                            Text { text: "Saved logins always require Windows Hello. Theme follows Windows automatically."; color: root.muted; font-size: 11px; wrap: word-wrap; }
-                            Text { text: "Use a VPN for remote access. Standard Mac VNC traffic is not encrypted."; color: root.muted; font-size: 11px; wrap: word-wrap; }
+                            VerticalLayout {
+                                spacing: 2px;
+                                HorizontalLayout {
+                                    VerticalLayout { alignment: center; Caption { text: "Mac scroll speed"; horizontal-stretch: 1; } }
+                                    Button {
+                                        text: "Reset"; quiet: true; accessible-label: "Reset Mac scroll speed to 100%";
+                                        enabled: round(root.scroll-speed) != 100;
+                                        clicked => { root.set-scroll-speed(100); scroll-speed-input.text = round(root.scroll-speed); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Slider {
+                                        accessible-label: "Mac scroll speed"; minimum: 1; maximum: 500; step: 1; value <=> root.scroll-speed;
+                                        changed => { scroll-speed-input.text = round(root.scroll-speed); root.scroll-speed-changed(); }
+                                    }
+                                    scroll-speed-input := LineEdit {
+                                        accessible-label: "Mac scroll speed percent"; width: 56px; input-type: InputType.number;
+                                        text: round(root.scroll-speed);
+                                        edited(value) => { if value.is-float() && value.to-float() >= 1 && value.to-float() <= 500 { root.set-scroll-speed(value.to-float()); } }
+                                        accepted(value) => { if value.is-float() { root.set-scroll-speed(value.to-float()); } self.text = round(root.scroll-speed); }
+                                        changed has-focus => { if !self.has-focus { if self.text.is-float() { root.set-scroll-speed(self.text.to-float()); } self.text = round(root.scroll-speed); } }
+                                    }
+                                    Text { text: "%"; color: root.ink; vertical-alignment: center; horizontal-stretch: 0; }
+                                }
+                            }
+                            // Takes the card's spare height, keeping the version and updates at the bottom.
+                            Rectangle { vertical-stretch: 1; }
                             Rectangle { height: 1px; background: root.outline; }
                             HorizontalLayout {
                                 Text { text: "MacCanvas " + root.app-version; color: root.muted; font-size: 11px; vertical-alignment: center; }
@@ -603,6 +637,7 @@ export component App inherits Window {
                             current-index <=> root.encoding-index;
                         }
                         Text { text: root.encoding-description; color: root.muted; font-size: 12px; wrap: word-wrap; }
+                        if root.encoding-index >= 2 : Text { text: "Standard VNC screen and input traffic is not encrypted. Use a VPN for remote access."; color: root.muted; font-size: 12px; wrap: word-wrap; }
                         Button { text: "Compare methods & bandwidth estimates"; clicked => { root.help-open = true; } }
                         if root.encoding-index >= 2 : HorizontalLayout {
                             Caption { text: "Compression effort: " + round(root.compression-level); }

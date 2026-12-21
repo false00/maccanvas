@@ -753,12 +753,30 @@ fn write_loop(
     let mut last_request = Instant::now();
     let mut pending = None;
     let mut ignore_in_flight_budget = false;
+    // Standard VNC scrolls the Mac by whole lines, one wheel pulse each.
+    let mut scroller = crate::input::Scroller::pulses(1.0);
+    let mut buttons = 0;
     while !control.cancelled.load(Ordering::Acquire) {
+        let now = Instant::now();
+        while let Some(scroll) = scroller.tick(now) {
+            Command::Scroll {
+                x: scroll.x,
+                y: scroll.y,
+                buttons: scroll.buttons,
+                steps: scroll.steps()?,
+            }
+            .write(writer)?;
+        }
         let delay = pending.map_or(Duration::from_millis(100), |(_, bytes)| {
             (last_request + settings.request_interval(bytes))
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(100))
         });
+        let delay = if scroller.active() {
+            delay.min(Duration::from_millis(2))
+        } else {
+            delay
+        };
         if let Some((size, bytes)) = pending
             && Instant::now() >= last_request + settings.request_interval(bytes)
         {
@@ -801,7 +819,16 @@ fn write_loop(
                 last_request = Instant::now();
             }
             Ok(WriterCommand::DropFile { .. } | WriterCommand::ExportDrag { .. }) => (),
+            Ok(WriterCommand::Input(Command::Wheel(input))) => scroller.push(input, Instant::now()),
             Ok(WriterCommand::Input(command)) => {
+                if let Command::Pointer {
+                    buttons: pressed, ..
+                } = command
+                    && pressed != buttons
+                {
+                    buttons = pressed;
+                    scroller.interrupt();
+                }
                 command.write(writer)?;
                 if matches!(command, Command::Refresh { .. }) {
                     last_request = Instant::now();
@@ -1147,6 +1174,54 @@ mod tests {
                 break;
             }
         }
+        control.cancelled.store(true, Ordering::Release);
+        drop(sender);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn wheel_notches_are_paced_into_line_pulses() {
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let control = Arc::new(Control::new(false));
+        let (sent, received) = mpsc::channel();
+        let worker_control = control.clone();
+        let worker = thread::spawn(move || {
+            write_loop(
+                &mut Sink { sent },
+                receiver,
+                StreamSettings {
+                    encoding: crate::streaming::Encoding::Auto,
+                    ..Default::default()
+                },
+                &worker_control,
+                |_| Ok(()),
+            )
+            .unwrap()
+        });
+        sender
+            .send(WriterCommand::Input(Command::Wheel(
+                crate::input::ScrollInput {
+                    x: 1,
+                    y: 2,
+                    buttons: 0,
+                    horizontal: 0.0,
+                    vertical: 3.0,
+                    notched: true,
+                },
+            )))
+            .unwrap();
+        let mut presses = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while presses.len() < 3 {
+            let fragment = received
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if fragment == [5, 8] {
+                presses.push(Instant::now());
+            }
+        }
+        // A three-line notch arrives as three paced line pulses, not one burst.
+        assert!(presses[2] - presses[0] >= Duration::from_millis(8));
         control.cancelled.store(true, Ordering::Release);
         drop(sender);
         worker.join().unwrap();

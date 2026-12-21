@@ -1,4 +1,7 @@
-use std::io::Write;
+use std::{
+    io::Write,
+    time::{Duration, Instant},
+};
 
 use crate::{
     error::{Error, Result},
@@ -6,16 +9,34 @@ use crate::{
     streaming::StreamSettings,
 };
 
+// Slint reports one wheel notch as 60 logical pixels.
 const SCROLL_PIXELS_PER_NOTCH: f64 = 60.0;
-const MACOS_PIXELS_PER_SCROLL_LINE: u32 = 12;
 const SCROLL_BATCH: u16 = 16;
 const MAX_PENDING_SCROLL: f64 = 4096.0;
+const SCROLL_INTERVAL: Duration = Duration::from_millis(8);
+const GLIDE_TIME_CONSTANT: f64 = 0.03;
+const GESTURE_IDLE: Duration = Duration::from_millis(150);
+// Keep both in sync with the "Mac scroll speed" controls and their Reset in ui/app.slint.
+const SCROLL_SPEED_RANGE: std::ops::RangeInclusive<u16> = 1..=500;
+pub const DEFAULT_SCROLL_SPEED: u16 = 100;
+
+pub fn validate_scroll_speed(percent: u16) -> Result<u16> {
+    if SCROLL_SPEED_RANGE.contains(&percent) {
+        Ok(percent)
+    } else {
+        Err(Error::Configuration(format!(
+            "Mac scroll speed must be between {}% and {}%",
+            SCROLL_SPEED_RANGE.start(),
+            SCROLL_SPEED_RANGE.end()
+        )))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollScale {
     horizontal: u32,
     vertical: u32,
-    pixels_per_line: u32,
+    speed_percent: u16,
 }
 
 impl ScrollScale {
@@ -45,66 +66,321 @@ impl ScrollScale {
         Ok(Self {
             horizontal,
             vertical,
-            pixels_per_line: 1,
+            speed_percent: DEFAULT_SCROLL_SPEED,
         })
     }
 
-    pub fn for_macos(self) -> Self {
+    pub fn with_speed(self, percent: u16) -> Self {
         Self {
-            pixels_per_line: MACOS_PIXELS_PER_SCROLL_LINE,
+            speed_percent: percent,
             ..self
         }
     }
 
-    fn units(self, setting: u32) -> f64 {
-        // RFB has no page unit; use a bounded page-like burst for that Windows preference.
-        f64::from(if setting == u32::MAX { 20 } else { setting }) * f64::from(self.pixels_per_line)
-    }
-}
-
-#[derive(Default)]
-pub struct ScrollAccumulator {
-    horizontal: f64,
-    vertical: f64,
-}
-
-impl ScrollAccumulator {
-    pub fn add(&mut self, x: f32, y: f32, scale: ScrollScale) -> Result<()> {
-        let horizontal = self.horizontal
-            + f64::from(x) / SCROLL_PIXELS_PER_NOTCH * scale.units(scale.horizontal);
-        let vertical =
-            self.vertical + f64::from(y) / SCROLL_PIXELS_PER_NOTCH * scale.units(scale.vertical);
-        if !horizontal.is_finite() || !vertical.is_finite() {
-            self.clear();
+    pub fn input(
+        self,
+        x: u16,
+        y: u16,
+        buttons: u8,
+        delta_x: f32,
+        delta_y: f32,
+    ) -> Result<ScrollInput> {
+        let notches = (
+            f64::from(delta_x) / SCROLL_PIXELS_PER_NOTCH,
+            f64::from(delta_y) / SCROLL_PIXELS_PER_NOTCH,
+        );
+        let input = ScrollInput {
+            x,
+            y,
+            buttons,
+            horizontal: notches.0 * self.lines(self.horizontal),
+            vertical: notches.1 * self.lines(self.vertical),
+            // Classic wheels report whole notches; touchpads and free-spinning wheels do not.
+            notched: notches.0.fract() == 0.0 && notches.1.fract() == 0.0,
+        };
+        if !input.horizontal.is_finite() || !input.vertical.is_finite() {
             return Err(Error::Configuration("Scroll input must be finite".into()));
         }
-        self.horizontal = horizontal.clamp(-MAX_PENDING_SCROLL, MAX_PENDING_SCROLL);
-        self.vertical = vertical.clamp(-MAX_PENDING_SCROLL, MAX_PENDING_SCROLL);
-        Ok(())
+        Ok(input)
     }
 
-    pub fn drain(&mut self) -> ScrollSteps {
-        let both = self.horizontal.abs() >= 1.0 && self.vertical.abs() >= 1.0;
-        let vertical_limit = if both { SCROLL_BATCH / 2 } else { SCROLL_BATCH };
-        let vertical =
-            self.vertical
-                .trunc()
-                .clamp(-f64::from(vertical_limit), f64::from(vertical_limit)) as i8;
-        let horizontal_limit = SCROLL_BATCH - u16::from(vertical.unsigned_abs());
-        let horizontal =
-            self.horizontal
-                .trunc()
-                .clamp(-f64::from(horizontal_limit), f64::from(horizontal_limit)) as i8;
-        self.vertical -= f64::from(vertical);
-        self.horizontal -= f64::from(horizontal);
-        ScrollSteps {
-            horizontal,
-            vertical,
+    fn lines(self, setting: u32) -> f64 {
+        // RFB has no page unit; use a bounded page-like burst for that Windows preference.
+        f64::from(if setting == u32::MAX { 20 } else { setting }) * f64::from(self.speed_percent)
+            / 100.0
+    }
+}
+
+/// Wheel input in Windows lines, positive up and left, paced by the session that sends it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollInput {
+    pub x: u16,
+    pub y: u16,
+    pub buttons: u8,
+    pub horizontal: f64,
+    pub vertical: f64,
+    pub notched: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollPhase {
+    None,
+    Began,
+    Changed,
+    Ended,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScrollOutput {
+    pub x: u16,
+    pub y: u16,
+    pub buttons: u8,
+    pub horizontal: i32,
+    pub vertical: i32,
+    pub phase: ScrollPhase,
+}
+
+impl ScrollOutput {
+    pub fn steps(self) -> Result<ScrollSteps> {
+        let pulses = |units: i32| {
+            i8::try_from(units)
+                .map_err(|_| Error::Configuration("Scroll batch exceeds its input budget".into()))
+        };
+        ScrollSteps::new(pulses(self.horizontal)?, pulses(self.vertical)?)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Axis {
+    Horizontal,
+    Vertical,
+}
+
+/// Turns wheel input into evenly paced scroll output: an eased glide for each wheel notch, and
+/// a gesture with phases for touchpad motion when the output supports precise scrolling.
+pub struct Scroller {
+    units_per_line: f64,
+    batch: f64,
+    gestures: bool,
+    position: (u16, u16),
+    buttons: u8,
+    glide: (f64, f64),
+    carry: (f64, f64),
+    advanced: Option<Instant>,
+    emitted: Option<Instant>,
+    touched: Option<Instant>,
+    gesture: Option<Axis>,
+    ending: bool,
+}
+
+impl Scroller {
+    /// Precise scrolling in points, with trackpad-style gesture phases.
+    pub fn precise(points_per_line: f64) -> Self {
+        Self::new(points_per_line, MAX_PENDING_SCROLL, true)
+    }
+
+    /// Wheel-button pulses in bounded batches.
+    pub fn pulses(pulses_per_line: f64) -> Self {
+        Self::new(pulses_per_line, f64::from(SCROLL_BATCH), false)
+    }
+
+    fn new(units_per_line: f64, batch: f64, gestures: bool) -> Self {
+        Self {
+            units_per_line,
+            batch,
+            gestures,
+            position: (0, 0),
+            buttons: 0,
+            glide: (0.0, 0.0),
+            carry: (0.0, 0.0),
+            advanced: None,
+            emitted: None,
+            touched: None,
+            gesture: None,
+            ending: false,
         }
     }
 
-    pub fn clear(&mut self) {
-        *self = Self::default();
+    /// Whether output is still owed, so the caller should keep ticking soon.
+    pub fn active(&self) -> bool {
+        self.ending
+            || self.touched.is_some()
+            || self.glide != (0.0, 0.0)
+            || Self::owed(self.carry.0)
+            || Self::owed(self.carry.1)
+    }
+
+    fn owed(units: f64) -> bool {
+        units.abs() > 0.5
+    }
+
+    pub fn push(&mut self, input: ScrollInput, now: Instant) {
+        if !input.horizontal.is_finite() || !input.vertical.is_finite() {
+            return;
+        }
+        self.position = (input.x, input.y);
+        self.buttons = input.buttons;
+        let units = (
+            input.horizontal * self.units_per_line,
+            input.vertical * self.units_per_line,
+        );
+        // A touchpad can report a whole notch now and then; keep it in its gesture.
+        let touching = self
+            .touched
+            .is_some_and(|touched| now.saturating_duration_since(touched) < GESTURE_IDLE);
+        if input.notched && !touching {
+            self.end_gesture();
+            self.touched = None;
+            if self.glide == (0.0, 0.0) {
+                self.advanced = now.checked_sub(SCROLL_INTERVAL);
+            }
+            self.glide = (
+                Self::extend(self.glide.0, units.0),
+                Self::extend(self.glide.1, units.1),
+            );
+        } else {
+            self.glide = (0.0, 0.0);
+            self.touched = Some(now);
+            self.carry = (
+                (self.carry.0 + units.0).clamp(-MAX_PENDING_SCROLL, MAX_PENDING_SCROLL),
+                (self.carry.1 + units.1).clamp(-MAX_PENDING_SCROLL, MAX_PENDING_SCROLL),
+            );
+        }
+    }
+
+    fn extend(pending: f64, added: f64) -> f64 {
+        // Reversing direction drops the rest of the previous glide, as smooth scrolling does.
+        let next = if pending * added < 0.0 {
+            added
+        } else {
+            pending + added
+        };
+        next.clamp(-MAX_PENDING_SCROLL, MAX_PENDING_SCROLL)
+    }
+
+    /// Stops scrolling before a click, ending any open gesture first.
+    pub fn interrupt(&mut self) -> Option<ScrollOutput> {
+        self.glide = (0.0, 0.0);
+        self.carry = (0.0, 0.0);
+        self.touched = None;
+        self.end_gesture();
+        self.take_end()
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Option<ScrollOutput> {
+        if let Some(end) = self.take_end() {
+            return Some(end);
+        }
+        if self
+            .emitted
+            .is_some_and(|emitted| now.saturating_duration_since(emitted) < SCROLL_INTERVAL)
+        {
+            return None;
+        }
+        self.advance(now);
+        let phased = self.gestures && self.touched.is_some();
+        if phased {
+            match self.gesture {
+                Some(Axis::Horizontal) => self.carry.1 = 0.0,
+                Some(Axis::Vertical) => self.carry.0 = 0.0,
+                None => (),
+            }
+        }
+        let finishing = self.touched.is_none() && self.glide == (0.0, 0.0);
+        let (mut horizontal, mut vertical) = self.whole(finishing);
+        if horizontal == 0 && vertical == 0 {
+            if self
+                .touched
+                .is_some_and(|touched| now.saturating_duration_since(touched) >= GESTURE_IDLE)
+            {
+                self.touched = None;
+                self.carry = (0.0, 0.0);
+                self.end_gesture();
+                return self.take_end();
+            }
+            return None;
+        }
+        let phase = if !phased {
+            ScrollPhase::None
+        } else if self.gesture.is_none() {
+            // AppKit follows each event's larger axis, so a gesture keeps the axis it opened on.
+            if horizontal.abs() > vertical.abs() {
+                self.gesture = Some(Axis::Horizontal);
+                vertical = 0;
+                self.carry.1 = 0.0;
+            } else {
+                self.gesture = Some(Axis::Vertical);
+                horizontal = 0;
+                self.carry.0 = 0.0;
+            }
+            ScrollPhase::Began
+        } else {
+            ScrollPhase::Changed
+        };
+        self.carry.0 -= f64::from(horizontal);
+        self.carry.1 -= f64::from(vertical);
+        self.emitted = Some(now);
+        Some(self.output(horizontal, vertical, phase))
+    }
+
+    fn advance(&mut self, now: Instant) {
+        let elapsed = self.advanced.map_or(SCROLL_INTERVAL, |advanced| {
+            now.saturating_duration_since(advanced)
+        });
+        self.advanced = Some(now);
+        let share = 1.0 - (-elapsed.as_secs_f64() / GLIDE_TIME_CONSTANT).exp();
+        for (glide, carry) in [
+            (&mut self.glide.0, &mut self.carry.0),
+            (&mut self.glide.1, &mut self.carry.1),
+        ] {
+            let step = if glide.abs() < 0.5 {
+                *glide
+            } else {
+                *glide * share
+            };
+            *glide -= step;
+            *carry += step;
+        }
+    }
+
+    fn whole(&self, finishing: bool) -> (i32, i32) {
+        // A finished glide sends its last part-unit only when it is more than half a unit.
+        let units = |value: f64| match (finishing, Self::owed(value)) {
+            (true, true) => value.round(),
+            (true, false) => 0.0,
+            (false, _) => value.trunc(),
+        };
+        let (horizontal, vertical) = (units(self.carry.0), units(self.carry.1));
+        let vertical_limit = if horizontal != 0.0 && vertical != 0.0 {
+            self.batch / 2.0
+        } else {
+            self.batch
+        };
+        let vertical = vertical.clamp(-vertical_limit, vertical_limit);
+        let horizontal_limit = self.batch - vertical.abs();
+        let horizontal = horizontal.clamp(-horizontal_limit, horizontal_limit);
+        (horizontal as i32, vertical as i32)
+    }
+
+    fn end_gesture(&mut self) {
+        if self.gesture.take().is_some() {
+            self.ending = true;
+        }
+    }
+
+    fn take_end(&mut self) -> Option<ScrollOutput> {
+        std::mem::take(&mut self.ending).then(|| self.output(0, 0, ScrollPhase::Ended))
+    }
+
+    fn output(&self, horizontal: i32, vertical: i32, phase: ScrollPhase) -> ScrollOutput {
+        ScrollOutput {
+            x: self.position.0,
+            y: self.position.1,
+            buttons: self.buttons,
+            horizontal,
+            vertical,
+            phase,
+        }
     }
 }
 
@@ -160,6 +436,7 @@ pub enum Command {
         buttons: u8,
         steps: ScrollSteps,
     },
+    Wheel(ScrollInput),
     Key {
         keysym: u32,
         down: bool,
@@ -178,6 +455,11 @@ impl Command {
             Self::Audio(_) => {
                 return Err(Error::Configuration(
                     "Standard VNC has no audio control message".into(),
+                ));
+            }
+            Self::Wheel(_) => {
+                return Err(Error::Configuration(
+                    "Wheel input must be paced by its session".into(),
                 ));
             }
             Self::Scroll {
@@ -233,170 +515,202 @@ mod tests {
     const NORMAL_SCROLL: ScrollScale = ScrollScale {
         horizontal: 3,
         vertical: 3,
-        pixels_per_line: 1,
+        speed_percent: DEFAULT_SCROLL_SPEED,
     };
 
-    #[test]
-    fn macos_pixel_wheel_preserves_windows_line_distance() {
-        let mut scroll = ScrollAccumulator::default();
-        scroll.add(0.0, 60.0, NORMAL_SCROLL.for_macos()).unwrap();
-        assert_eq!(scroll.drain(), ScrollSteps::new(0, 16).unwrap());
-        assert_eq!(scroll.drain(), ScrollSteps::new(0, 16).unwrap());
-        assert_eq!(scroll.drain(), ScrollSteps::new(0, 4).unwrap());
-        assert!(scroll.drain().is_empty());
-    }
-
-    #[test]
-    fn macos_pixel_wheel_keeps_fractional_motion_and_both_directions() {
-        let mut scroll = ScrollAccumulator::default();
-        let mut total = (0, 0);
-        for _ in 0..4 {
-            scroll.add(15.0, -15.0, NORMAL_SCROLL.for_macos()).unwrap();
-            loop {
-                let steps = scroll.drain();
-                if steps.is_empty() {
-                    break;
-                }
-                total.0 += i32::from(steps.horizontal);
-                total.1 += i32::from(steps.vertical);
-            }
+    fn wheel(horizontal: f64, vertical: f64, notched: bool) -> ScrollInput {
+        ScrollInput {
+            x: 40,
+            y: 30,
+            buttons: 0,
+            horizontal,
+            vertical,
+            notched,
         }
-        assert_eq!(total, (36, -36));
+    }
+
+    fn drive(
+        scroller: &mut Scroller,
+        start: Instant,
+        from: u64,
+        to: u64,
+    ) -> Vec<(u64, ScrollOutput)> {
+        (from..to)
+            .filter_map(|ms| {
+                scroller
+                    .tick(start + Duration::from_millis(ms))
+                    .map(|output| (ms, output))
+            })
+            .collect()
     }
 
     #[test]
-    fn macos_pixel_wheel_honors_disabled_axes_and_page_settings() {
-        let mut scroll = ScrollAccumulator::default();
-        scroll
-            .add(
-                60.0,
-                60.0,
-                ScrollScale {
-                    horizontal: 0,
-                    vertical: u32::MAX,
-                    pixels_per_line: 1,
-                }
-                .for_macos(),
-            )
+    fn windows_sensitivity_speed_and_page_settings_map_wheel_input_to_lines() {
+        assert_eq!(
+            NORMAL_SCROLL.input(1, 2, 4, 0.0, 60.0).unwrap(),
+            ScrollInput {
+                x: 1,
+                y: 2,
+                buttons: 4,
+                horizontal: 0.0,
+                vertical: 3.0,
+                notched: true,
+            }
+        );
+        let slower = NORMAL_SCROLL
+            .with_speed(50)
+            .input(0, 0, 0, -60.0, 0.0)
             .unwrap();
-        let mut total = 0;
-        loop {
-            let steps = scroll.drain();
-            if steps.is_empty() {
-                break;
-            }
-            assert_eq!(steps.horizontal, 0);
-            total += i32::from(steps.vertical);
+        assert_eq!(
+            (slower.horizontal, slower.vertical, slower.notched),
+            (-1.5, 0.0, true)
+        );
+        let page = ScrollScale {
+            horizontal: 0,
+            vertical: u32::MAX,
+            speed_percent: DEFAULT_SCROLL_SPEED,
         }
-        assert_eq!(total, 240);
-    }
-
-    #[test]
-    fn wheel_magnitude_and_windows_sensitivity_are_preserved() {
-        let mut scroll = ScrollAccumulator::default();
-        scroll.add(0.0, 60.0, NORMAL_SCROLL).unwrap();
-        assert_eq!(scroll.drain(), ScrollSteps::new(0, 3).unwrap());
-        scroll.add(0.0, -180.0, NORMAL_SCROLL).unwrap();
-        assert_eq!(scroll.drain(), ScrollSteps::new(0, -9).unwrap());
-    }
-
-    #[test]
-    fn high_resolution_wheel_and_touchpad_fractions_are_not_discarded() {
-        let mut scroll = ScrollAccumulator::default();
-        let mut total = 0;
-        for _ in 0..4 {
-            scroll.add(0.0, 15.0, NORMAL_SCROLL).unwrap();
-            total += scroll.drain().vertical;
-        }
-        assert_eq!(total, 3);
-        for _ in 0..20 {
-            scroll.add(1.0, 0.0, NORMAL_SCROLL).unwrap();
-        }
-        assert_eq!(scroll.drain(), ScrollSteps::new(1, 0).unwrap());
-    }
-
-    #[test]
-    fn accelerated_diagonal_scroll_is_drained_fairly_in_bounded_batches() {
-        let mut scroll = ScrollAccumulator::default();
-        scroll.add(600.0, 600.0, NORMAL_SCROLL).unwrap();
-        let mut total = (0, 0);
-        loop {
-            let steps = scroll.drain();
-            if steps.is_empty() {
-                break;
-            }
-            assert!(steps.horizontal > 0 && steps.vertical > 0);
-            assert!(
-                u16::from(steps.horizontal.unsigned_abs())
-                    + u16::from(steps.vertical.unsigned_abs())
-                    <= SCROLL_BATCH
-            );
-            total.0 += i32::from(steps.horizontal);
-            total.1 += i32::from(steps.vertical);
-        }
-        assert_eq!(total, (30, 30));
-    }
-
-    #[test]
-    fn fast_scroll_bursts_are_capped_without_errors_or_unbounded_batches() {
-        for (delta, gestures) in [(60.0, 200), (f32::MAX, 1)] {
-            let mut scroll = ScrollAccumulator::default();
-            for _ in 0..gestures {
-                scroll
-                    .add(delta, -delta, NORMAL_SCROLL.for_macos())
-                    .unwrap();
-            }
-            let mut total = (0, 0);
-            loop {
-                let steps = scroll.drain();
-                if steps.is_empty() {
-                    break;
-                }
-                assert!(steps.horizontal > 0 && steps.vertical < 0);
-                assert!(
-                    u16::from(steps.horizontal.unsigned_abs())
-                        + u16::from(steps.vertical.unsigned_abs())
-                        <= SCROLL_BATCH
-                );
-                total.0 += i32::from(steps.horizontal);
-                total.1 += i32::from(steps.vertical);
-            }
-            assert_eq!(total, (4096, -4096));
-            scroll.add(-60.0, 60.0, NORMAL_SCROLL).unwrap();
-            assert_eq!(scroll.drain(), ScrollSteps::new(-3, 3).unwrap());
-        }
-    }
-
-    #[test]
-    fn disabled_and_page_preferences_are_handled_explicitly() {
-        let mut scroll = ScrollAccumulator::default();
-        scroll
-            .add(
-                60.0,
-                60.0,
-                ScrollScale {
-                    horizontal: 0,
-                    vertical: u32::MAX,
-                    pixels_per_line: 1,
-                },
-            )
-            .unwrap();
-        assert_eq!(scroll.drain(), ScrollSteps::new(0, 16).unwrap());
-        assert_eq!(scroll.drain(), ScrollSteps::new(0, 4).unwrap());
-        assert!(scroll.drain().is_empty());
-    }
-
-    #[test]
-    fn release_clears_pending_scroll_and_invalid_input_cannot_fill_the_queue() {
-        let mut scroll = ScrollAccumulator::default();
-        scroll.add(60.0, 60.0, NORMAL_SCROLL).unwrap();
-        scroll.clear();
-        assert!(scroll.drain().is_empty());
+        .input(0, 0, 0, 60.0, 60.0)
+        .unwrap();
+        assert_eq!((page.horizontal, page.vertical), (0.0, 20.0));
+        let touchpad = NORMAL_SCROLL.input(0, 0, 0, 0.0, 15.0).unwrap();
+        assert_eq!((touchpad.vertical, touchpad.notched), (0.75, false));
         for delta in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert!(scroll.add(delta, delta, NORMAL_SCROLL).is_err());
-            assert!(scroll.drain().is_empty());
+            assert!(NORMAL_SCROLL.input(0, 0, 0, delta, delta).is_err());
         }
-        assert!(ScrollSteps::new(-128, -128).is_err());
+    }
+
+    #[test]
+    fn wheel_notches_glide_in_eased_paced_steps_without_losing_distance() {
+        let start = Instant::now();
+        let mut scroller = Scroller::precise(12.0);
+        scroller.push(wheel(0.0, 3.0, true), start);
+        let glide = drive(&mut scroller, start, 0, 1000);
+        let steps: Vec<i32> = glide.iter().map(|(_, output)| output.vertical).collect();
+        assert_eq!(steps.iter().sum::<i32>(), 36);
+        assert!(steps.len() >= 8, "a notch must be spread out: {steps:?}");
+        assert!(steps[0] < 36 && steps[0] > *steps.last().unwrap());
+        assert!(glide.iter().all(|(_, output)| {
+            output.phase == ScrollPhase::None
+                && output.horizontal == 0
+                && (output.x, output.y) == (40, 30)
+        }));
+        assert!(glide.windows(2).all(|pair| pair[1].0 - pair[0].0 >= 8));
+        assert!(glide.last().unwrap().0 < 250);
+        assert!(!scroller.active());
+
+        let later = start + Duration::from_secs(1);
+        scroller.push(wheel(0.0, 3.0, true), later);
+        assert!(scroller.tick(later).unwrap().vertical > 0);
+        scroller.push(wheel(0.0, -3.0, true), later);
+        let reversed: i32 = drive(&mut scroller, later, 1, 1000)
+            .iter()
+            .map(|(_, output)| output.vertical)
+            .sum();
+        assert!((-36..=-35).contains(&reversed), "{reversed}");
+    }
+
+    #[test]
+    fn touchpad_motion_is_one_axis_gesture_that_ends_after_idle() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut scroller = Scroller::precise(12.0);
+        let mut outputs = Vec::new();
+        for ms in 0..60 {
+            if ms % 10 == 0 {
+                // Mostly vertical, with the sideways drift precision touchpads report.
+                scroller.push(wheel(0.1, 0.25, false), at(ms));
+            }
+            if ms == 55 {
+                // A touchpad's occasional whole notch stays in its gesture.
+                scroller.push(wheel(0.0, 1.0, true), at(ms));
+            }
+            outputs.extend(scroller.tick(at(ms)));
+        }
+        outputs.extend(
+            drive(&mut scroller, start, 60, 400)
+                .into_iter()
+                .map(|(_, output)| output),
+        );
+        let phases: Vec<_> = outputs.iter().map(|output| output.phase).collect();
+        assert_eq!(phases.first(), Some(&ScrollPhase::Began));
+        assert!(
+            phases[1..phases.len() - 1]
+                .iter()
+                .all(|phase| *phase == ScrollPhase::Changed)
+        );
+        assert!(outputs.iter().all(|output| output.horizontal == 0));
+        assert_eq!(
+            outputs.iter().map(|output| output.vertical).sum::<i32>(),
+            6 * 3 + 12
+        );
+        assert_eq!(
+            outputs.last(),
+            Some(&ScrollOutput {
+                x: 40,
+                y: 30,
+                buttons: 0,
+                horizontal: 0,
+                vertical: 0,
+                phase: ScrollPhase::Ended,
+            })
+        );
+        assert!(!scroller.active());
+    }
+
+    #[test]
+    fn clicks_end_open_gestures_and_stop_pending_scrolls() {
+        let start = Instant::now();
+        let mut scroller = Scroller::precise(12.0);
+        scroller.push(wheel(0.0, 1.0, false), start);
+        assert_eq!(scroller.tick(start).unwrap().phase, ScrollPhase::Began);
+        assert_eq!(scroller.interrupt().unwrap().phase, ScrollPhase::Ended);
+        let later = start + Duration::from_millis(20);
+        scroller.push(wheel(0.0, 3.0, true), later);
+        assert_eq!(scroller.tick(later).unwrap().phase, ScrollPhase::None);
+        assert_eq!(scroller.interrupt(), None);
+        assert!(!scroller.active());
+        assert!(drive(&mut scroller, later, 1, 400).is_empty());
+    }
+
+    #[test]
+    fn pulses_are_paced_in_bounded_fair_batches_and_keep_fractions() {
+        let start = Instant::now();
+        let mut scroller = Scroller::pulses(12.0);
+        scroller.push(wheel(1e9, -1e9, true), start);
+        let burst = drive(&mut scroller, start, 0, 5000);
+        assert!(burst.iter().all(|(_, output)| {
+            output.phase == ScrollPhase::None
+                && output.horizontal.abs() <= 8
+                && output.vertical.abs() <= 8
+                && output.steps().is_ok()
+        }));
+        assert!(burst.windows(2).all(|pair| pair[1].0 - pair[0].0 >= 8));
+        let total = burst.iter().fold((0, 0), |sum, (_, output)| {
+            (sum.0 + output.horizontal, sum.1 + output.vertical)
+        });
+        assert_eq!(total, (4096, -4096));
+
+        let mut lines = Scroller::pulses(1.0);
+        for ms in 0..4 {
+            lines.push(wheel(0.25, 0.0, false), start + Duration::from_millis(ms));
+        }
+        let fractions = drive(&mut lines, start, 0, 400);
+        assert_eq!(
+            fractions
+                .iter()
+                .map(|(_, output)| output.horizontal)
+                .sum::<i32>(),
+            1
+        );
+        assert!(
+            ScrollOutput {
+                horizontal: 200,
+                ..fractions[0].1
+            }
+            .steps()
+            .is_err()
+        );
         assert!(ScrollSteps::new(8, 9).is_err());
     }
 
