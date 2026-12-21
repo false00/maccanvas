@@ -22,7 +22,7 @@ One portable viewer. No extra DLLs or subscription.
 - **HEVC performance modes:** Apple's H.265 stream at up to 30 or 60 FPS, with encrypted control/video, a custom bitrate ceiling, Windows-selected GPU decoding, and a bundled native fallback.
 - **Mac audio:** optional HEVC-session playback through your Windows output, with local volume and mute controls.
 - **Quality controls:** lossless VNC and JPEG options, maximum update rate, and a VNC bandwidth target, with an in-app comparison guide.
-- **Familiar controls:** mouse, keyboard, Windows-sensitive scrolling with an adjustable Mac scroll speed, full screen, and optional Ctrl-to-Command shortcuts.
+- **Familiar controls:** mouse, keyboard, smooth Windows-sensitive scrolling with an adjustable Mac scroll speed, full screen, and optional Ctrl-to-Command shortcuts.
 - **Glass-inspired appearance:** black/charcoal in dark mode, Apple-style whites and grays in light mode, and system-blue controls. Follows Windows appearance preferences.
 - **Easy updates:** checks the official release on launch and prompts before a verified, one-click update and restart.
 - **Clipboard and files:** text, links, images, rich text, and file drag and drop in High Performance mode, plus opt-in VNC text sharing and verified SFTP transfers.
@@ -84,6 +84,12 @@ Each mouse-wheel notch follows **Lines to scroll at a time** in Windows
 to 500% (100% matches Windows; **Reset** returns to it). It applies immediately
 to standard VNC and High Performance sessions without changing scrolling in
 other Windows apps.
+
+In High Performance sessions, MacCanvas uses the Mac's own precise scrolling
+when the Mac offers it: each wheel notch glides over about a tenth of a second,
+and precision-touchpad scrolling reaches Mac apps as a trackpad gesture.
+Standard VNC, and Macs without precise scrolling, receive evenly paced wheel
+steps instead.
 
 ## Quality and statistics
 

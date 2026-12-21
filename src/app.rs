@@ -85,7 +85,6 @@ struct State {
     remote_drag_name: Option<String>,
     pointer: (u16, u16),
     pending_pointer: Option<(u16, u16)>,
-    scroll: input::ScrollAccumulator,
     scroll_scale: input::ScrollScale,
     keys: HashMap<String, u32>,
     modifiers: [bool; 4],
@@ -142,7 +141,6 @@ impl State {
     fn release(&mut self) -> Result<()> {
         self.pending_pointer = None;
         self.remote_drag_name = None;
-        self.scroll.clear();
         let keys: Vec<_> = self.keys.drain().map(|(_, value)| value).collect();
         let modifiers = std::mem::take(&mut self.modifiers);
         let buttons = std::mem::take(&mut self.buttons);
@@ -172,19 +170,6 @@ impl State {
                 x: self.pointer.0,
                 y: self.pointer.1,
                 buttons: 0,
-            })?;
-        }
-        Ok(())
-    }
-
-    fn flush_scroll(&mut self) -> Result<()> {
-        let steps = self.scroll.drain();
-        if !steps.is_empty() {
-            self.send(Command::Scroll {
-                x: self.pointer.0,
-                y: self.pointer.1,
-                buttons: self.buttons,
-                steps,
             })?;
         }
         Ok(())
@@ -1383,7 +1368,6 @@ pub fn run(
         remote_drag_name: None,
         pointer: (0, 0),
         pending_pointer: None,
-        scroll: input::ScrollAccumulator::default(),
         scroll_scale: input::ScrollScale::system()?,
         keys: HashMap::new(),
         modifiers: [false; 4],
@@ -1984,16 +1968,11 @@ pub fn run(
             };
             state.flush_pointer()?;
             state.pointer = (x, y);
-            let scale = state
+            let input = state
                 .scroll_scale
-                .with_speed(state.settings.scroll_speed_percent);
-            let scale = if state.session.as_ref().is_some_and(Session::uses_hevc) {
-                scale.for_macos()
-            } else {
-                scale
-            };
-            state.scroll.add(event.delta_x, event.delta_y, scale)?;
-            state.flush_scroll()
+                .with_speed(state.settings.scroll_speed_percent)
+                .input(x, y, state.buttons, event.delta_x, event.delta_y)?;
+            state.send(Command::Wheel(input))
         })();
         if let Err(error) = result {
             notify(&app, error);
@@ -2341,7 +2320,6 @@ pub fn run(
                 if app.get_connected() {
                     let mut state = timer_state.borrow_mut();
                     state.flush_pointer()?;
-                    state.flush_scroll()?;
                 }
                 let mut state = timer_state.borrow_mut();
                 let now = Instant::now();

@@ -19,7 +19,7 @@ use crate::{
     clipboard::Content,
     error::{Error, Result},
     geometry::Extent,
-    input::Command,
+    input::{Command, ScrollOutput, ScrollPhase, Scroller},
     protocol::{Decoder, ServerInfo},
     telemetry::Metered,
 };
@@ -29,6 +29,44 @@ use super::{crypto::Records, cursor, file_transfer, offers, pasteboard};
 const ENCODINGS: [i32; 13] = [
     1010, 1011, 1002, 6, 16, 1104, 1100, -223, 1101, 1105, 1107, 1109, 1110,
 ];
+const PRECISE_SCROLL: u8 = 0x17;
+// One Windows wheel line in Mac points (precise) or one-pixel wheel pulses (fallback).
+const SCROLL_UNITS_PER_LINE: f64 = 12.0;
+// Scroll waits while this many records are queued, so clicks and keys are never stuck behind it.
+const SCROLL_QUEUE_LIMIT: usize = 32;
+
+/// Whether the extended ServerInit's command bitmap lists a client message type.
+pub(super) fn accepts(name_field: &[u8], message: u8) -> bool {
+    name_field.len() >= 22
+        && name_field.starts_with(&[0, 0])
+        && name_field[6 + usize::from(message / 8)] & (0x80 >> (message % 8)) != 0
+}
+
+/// Apple's precise scroll-wheel event (type 0x17, version 1, kind 11).
+pub(super) fn scroll_wheel(scroll: ScrollOutput, backing: Extent) -> [u8; 58] {
+    let mut message = [0; 58];
+    message[..8].copy_from_slice(&[PRECISE_SCROLL, 0, 0, 54, 0, 1, 0, 11]);
+    for (axis, points) in [scroll.horizontal, scroll.vertical].into_iter().enumerate() {
+        // Line deltas are a tenth of the point distance, as tested viewers send them.
+        let lines = f64::from(points) / 10.0;
+        message[8 + 2 * axis..10 + 2 * axis].copy_from_slice(&(lines as i16).to_be_bytes());
+        message[14 + 4 * axis..18 + 4 * axis]
+            .copy_from_slice(&((lines * 65_536.0) as i32).to_be_bytes());
+        message[26 + 4 * axis..30 + 4 * axis].copy_from_slice(&points.to_be_bytes());
+    }
+    let phase: u32 = match scroll.phase {
+        ScrollPhase::None => 0,
+        ScrollPhase::Began => 1,
+        ScrollPhase::Changed => 2,
+        ScrollPhase::Ended => 4,
+    };
+    message[38..42].copy_from_slice(&phase.to_be_bytes());
+    // Continuous: applications read the point distance as a precise, trackpad-like scroll.
+    message[50..54].copy_from_slice(&2_u32.to_be_bytes());
+    message[54..56].copy_from_slice(&scroll.x.min((backing.width - 1) as u16).to_be_bytes());
+    message[56..58].copy_from_slice(&scroll.y.min((backing.height - 1) as u16).to_be_bytes());
+    message
+}
 
 fn failed(message: &str) -> Error {
     Error::Protocol(format!("Apple HEVC: {message}"))
@@ -185,6 +223,9 @@ pub(super) struct Channel {
     pub(super) files: file_transfer::Transfer,
     file_wire: Vec<u8>,
     file_remaining: usize,
+    scroller: Scroller,
+    precise_scroll: bool,
+    buttons: u8,
 }
 
 impl Channel {
@@ -202,6 +243,7 @@ impl Channel {
         let name_size = integer(&mut stream)? as usize;
         let name_field = read_bytes(&mut stream, name_size, 1_048_576)?;
         let file_capabilities = file_transfer::Capabilities::parse(&name_field);
+        let precise_scroll = accepts(&name_field, PRECISE_SCROLL);
         let name = crate::protocol::desktop_name(&name_field, true)?;
         stream.write_all(&viewer_info())?;
         stream.write_all(&[0x12, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1])?;
@@ -277,9 +319,20 @@ impl Channel {
                 files: file_transfer::Transfer::new(file_capabilities),
                 file_wire: Vec::new(),
                 file_remaining: 0,
+                scroller: if precise_scroll {
+                    Scroller::precise(SCROLL_UNITS_PER_LINE)
+                } else {
+                    Scroller::pulses(SCROLL_UNITS_PER_LINE)
+                },
+                precise_scroll,
+                buttons: 0,
             },
             ServerInfo { size, name },
         ))
+    }
+
+    pub fn precise_scroll(&self) -> bool {
+        self.precise_scroll
     }
 
     pub fn take_cursor(&mut self) -> Option<cursor::Update> {
@@ -414,6 +467,10 @@ impl Channel {
     }
 
     pub fn input(&mut self, command: Command, _scaled: Extent, backing: Extent) -> Result<()> {
+        if let Command::Wheel(scroll) = command {
+            self.scroller.push(scroll, Instant::now());
+            return self.tick_scroll(backing);
+        }
         if let Command::Scroll {
             x,
             y,
@@ -427,12 +484,39 @@ impl Channel {
             return Ok(());
         }
         if let Command::Pointer { x, y, buttons } = command {
+            if buttons != self.buttons {
+                self.buttons = buttons;
+                // A click ends an open scroll gesture first, as the Mac's own trackpad does.
+                if let Some(end) = self.scroller.interrupt() {
+                    self.send_scroll(end, backing)?;
+                }
+            }
             self.files.pointer(buttons);
             return self.pointer(x, y, buttons, backing);
         }
         let mut data = Zeroizing::new(Vec::new());
         command.write(&mut *data)?;
         self.send(&data)
+    }
+
+    pub fn tick_scroll(&mut self, backing: Extent) -> Result<()> {
+        let now = Instant::now();
+        while self.output.len() < SCROLL_QUEUE_LIMIT
+            && let Some(scroll) = self.scroller.tick(now)
+        {
+            self.send_scroll(scroll, backing)?;
+        }
+        Ok(())
+    }
+
+    fn send_scroll(&mut self, scroll: ScrollOutput, backing: Extent) -> Result<()> {
+        if self.precise_scroll {
+            return self.send(&scroll_wheel(scroll, backing));
+        }
+        for buttons in scroll.steps()?.buttons(scroll.buttons) {
+            self.pointer(scroll.x, scroll.y, buttons, backing)?;
+        }
+        Ok(())
     }
 
     pub fn poll(&mut self) -> Result<Vec<Notice>> {
