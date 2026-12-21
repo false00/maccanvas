@@ -417,6 +417,7 @@ export component App inherits Window {
                                         text: root.has-saved ? "Replace saved login after connecting" : "Save login in Credential Manager";
                                         checked <=> root.remember-password; enabled: !root.connected && !root.connecting;
                                     }
+                                    if root.remember-password : Text { text: "Using a saved login always requires Windows Hello."; color: root.muted; font-size: 11px; wrap: word-wrap; }
                                     if root.has-saved : Button {
                                         text: "Use Hello-protected saved login";
                                         enabled: !root.connected && !root.connecting;
@@ -442,6 +443,7 @@ export component App inherits Window {
                                 }
                             }
                             Rectangle { height: 1px; background: root.outline; }
+                            Caption { text: "KEYBOARD & MOUSE"; color: root.muted; }
                             CheckBox { text: "Ctrl shortcuts act as Command"; checked <=> root.ctrl-as-command; toggled => { root.save-preferences(); } }
                             VerticalLayout {
                                 spacing: 2px;
@@ -469,8 +471,8 @@ export component App inherits Window {
                                     Text { text: "%"; color: root.ink; vertical-alignment: center; horizontal-stretch: 0; }
                                 }
                             }
-                            Text { text: "Saved logins always require Windows Hello. Theme follows Windows automatically."; color: root.muted; font-size: 11px; wrap: word-wrap; }
-                            Text { text: "Use a VPN for remote access. Standard Mac VNC traffic is not encrypted."; color: root.muted; font-size: 11px; wrap: word-wrap; }
+                            // Takes the card's spare height, keeping the version and updates at the bottom.
+                            Rectangle { vertical-stretch: 1; }
                             Rectangle { height: 1px; background: root.outline; }
                             HorizontalLayout {
                                 Text { text: "MacCanvas " + root.app-version; color: root.muted; font-size: 11px; vertical-alignment: center; }
@@ -635,6 +637,7 @@ export component App inherits Window {
                             current-index <=> root.encoding-index;
                         }
                         Text { text: root.encoding-description; color: root.muted; font-size: 12px; wrap: word-wrap; }
+                        if root.encoding-index >= 2 : Text { text: "Standard VNC screen and input traffic is not encrypted. Use a VPN for remote access."; color: root.muted; font-size: 12px; wrap: word-wrap; }
                         Button { text: "Compare methods & bandwidth estimates"; clicked => { root.help-open = true; } }
                         if root.encoding-index >= 2 : HorizontalLayout {
                             Caption { text: "Compression effort: " + round(root.compression-level); }
