@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     error::{Error, Result},
+    input::{DEFAULT_SCROLL_SPEED, validate_scroll_speed},
     streaming::StreamSettings,
 };
 
@@ -116,6 +117,8 @@ pub struct Settings {
     pub version: u32,
     pub profiles: Vec<Profile>,
     pub ctrl_as_command: bool,
+    #[serde(default = "default_scroll_speed")]
+    pub scroll_speed_percent: u16,
     #[serde(default, rename = "hello_for_all_connections", skip_serializing)]
     pub legacy_hello_for_all: Option<bool>,
     #[serde(default, rename = "dark_theme", skip_serializing)]
@@ -140,12 +143,17 @@ fn enabled() -> bool {
     true
 }
 
+fn default_scroll_speed() -> u16 {
+    DEFAULT_SCROLL_SPEED
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
             version: 1,
             profiles: Vec::new(),
             ctrl_as_command: true,
+            scroll_speed_percent: DEFAULT_SCROLL_SPEED,
             legacy_hello_for_all: None,
             legacy_dark_theme: None,
             sidebar_open: true,
@@ -176,6 +184,7 @@ impl Settings {
                 "Unsupported settings version or too many machines".into(),
             ));
         }
+        validate_scroll_speed(self.scroll_speed_percent)?;
         let mut identifiers = HashSet::new();
         for profile in &self.profiles {
             profile.validate()?;
@@ -245,6 +254,17 @@ mod tests {
         let restored: Settings =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert!(!restored.clipboard_for(true));
+    }
+
+    #[test]
+    fn older_settings_keep_windows_scroll_distance_and_any_speed_from_1_to_500_percent_is_valid() {
+        let mut settings: Settings =
+            serde_json::from_str(r#"{"version":1,"profiles":[],"ctrl_as_command":true}"#).unwrap();
+        assert_eq!(settings.scroll_speed_percent, 100);
+        for (percent, valid) in [(1, true), (37, true), (500, true), (0, false), (501, false)] {
+            settings.scroll_speed_percent = percent;
+            assert_eq!(settings.validate().is_ok(), valid, "{percent}%");
+        }
     }
 
     #[test]

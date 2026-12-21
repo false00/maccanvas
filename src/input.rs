@@ -10,12 +10,28 @@ const SCROLL_PIXELS_PER_NOTCH: f64 = 60.0;
 const MACOS_PIXELS_PER_SCROLL_LINE: u32 = 12;
 const SCROLL_BATCH: u16 = 16;
 const MAX_PENDING_SCROLL: f64 = 4096.0;
+// Keep both in sync with the "Mac scroll speed" controls and their Reset in ui/app.slint.
+const SCROLL_SPEED_RANGE: std::ops::RangeInclusive<u16> = 1..=500;
+pub const DEFAULT_SCROLL_SPEED: u16 = 100;
+
+pub fn validate_scroll_speed(percent: u16) -> Result<u16> {
+    if SCROLL_SPEED_RANGE.contains(&percent) {
+        Ok(percent)
+    } else {
+        Err(Error::Configuration(format!(
+            "Mac scroll speed must be between {}% and {}%",
+            SCROLL_SPEED_RANGE.start(),
+            SCROLL_SPEED_RANGE.end()
+        )))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScrollScale {
     horizontal: u32,
     vertical: u32,
     pixels_per_line: u32,
+    speed_percent: u16,
 }
 
 impl ScrollScale {
@@ -46,6 +62,7 @@ impl ScrollScale {
             horizontal,
             vertical,
             pixels_per_line: 1,
+            speed_percent: DEFAULT_SCROLL_SPEED,
         })
     }
 
@@ -56,9 +73,19 @@ impl ScrollScale {
         }
     }
 
+    pub fn with_speed(self, percent: u16) -> Self {
+        Self {
+            speed_percent: percent,
+            ..self
+        }
+    }
+
     fn units(self, setting: u32) -> f64 {
         // RFB has no page unit; use a bounded page-like burst for that Windows preference.
-        f64::from(if setting == u32::MAX { 20 } else { setting }) * f64::from(self.pixels_per_line)
+        f64::from(if setting == u32::MAX { 20 } else { setting })
+            * f64::from(self.pixels_per_line)
+            * f64::from(self.speed_percent)
+            / 100.0
     }
 }
 
@@ -234,6 +261,7 @@ mod tests {
         horizontal: 3,
         vertical: 3,
         pixels_per_line: 1,
+        speed_percent: DEFAULT_SCROLL_SPEED,
     };
 
     #[test]
@@ -275,6 +303,7 @@ mod tests {
                     horizontal: 0,
                     vertical: u32::MAX,
                     pixels_per_line: 1,
+                    speed_percent: DEFAULT_SCROLL_SPEED,
                 }
                 .for_macos(),
             )
@@ -298,6 +327,23 @@ mod tests {
         assert_eq!(scroll.drain(), ScrollSteps::new(0, 3).unwrap());
         scroll.add(0.0, -180.0, NORMAL_SCROLL).unwrap();
         assert_eq!(scroll.drain(), ScrollSteps::new(0, -9).unwrap());
+    }
+
+    #[test]
+    fn scroll_speed_scales_each_notch_in_both_modes_and_keeps_fractions() {
+        let mut scroll = ScrollAccumulator::default();
+        for expected in [1, 2] {
+            scroll.add(0.0, 60.0, NORMAL_SCROLL.with_speed(50)).unwrap();
+            assert_eq!(scroll.drain(), ScrollSteps::new(0, expected).unwrap());
+        }
+        scroll
+            .add(0.0, -60.0, NORMAL_SCROLL.for_macos().with_speed(25))
+            .unwrap();
+        assert_eq!(scroll.drain(), ScrollSteps::new(0, -9).unwrap());
+        scroll
+            .add(60.0, 0.0, NORMAL_SCROLL.with_speed(200))
+            .unwrap();
+        assert_eq!(scroll.drain(), ScrollSteps::new(6, 0).unwrap());
     }
 
     #[test]
@@ -378,6 +424,7 @@ mod tests {
                     horizontal: 0,
                     vertical: u32::MAX,
                     pixels_per_line: 1,
+                    speed_percent: DEFAULT_SCROLL_SPEED,
                 },
             )
             .unwrap();
