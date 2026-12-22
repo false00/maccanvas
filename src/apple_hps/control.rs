@@ -30,6 +30,7 @@ const ENCODINGS: [i32; 13] = [
     1010, 1011, 1002, 6, 16, 1104, 1100, -223, 1101, 1105, 1107, 1109, 1110,
 ];
 const PRECISE_SCROLL: u8 = 0x17;
+const HEVC_MAX_PIXELS: u64 = 16_777_216;
 // One Windows wheel line in Mac points (precise) or one-pixel wheel pulses (fallback).
 const SCROLL_UNITS_PER_LINE: f64 = 12.0;
 // Scroll waits while this many records are queued, so clicks and keys are never stuck behind it.
@@ -235,7 +236,7 @@ impl Channel {
         let width = word(&mut stream)?;
         let height = word(&mut stream)?;
         let size = Extent::new(u32::from(width), u32::from(height))?;
-        if size.width * size.height > 16_777_216 {
+        if u64::from(size.width) * u64::from(size.height) > HEVC_MAX_PIXELS {
             return Err(failed("physical display exceeds the HEVC pixel limit"));
         }
         let mut format = [0; 16];
@@ -303,32 +304,52 @@ impl Channel {
         thread::sleep(Duration::from_millis(200));
         stream.inner.set_nonblocking(true)?;
         Ok((
-            Self {
-                stream,
-                cipher,
-                wire: Vec::new(),
-                output: VecDeque::new(),
-                output_offset: 0,
-                fallback: Decoder::new(size),
-                cursor_cache: cursor::Cache::default(),
-                cursor: None,
-                pasteboard: pasteboard::Incoming::default(),
-                clipboard_enabled: false,
-                clipboard_requested: None,
-                clipboard: None,
-                files: file_transfer::Transfer::new(file_capabilities),
-                file_wire: Vec::new(),
-                file_remaining: 0,
-                scroller: if precise_scroll {
-                    Scroller::precise(SCROLL_UNITS_PER_LINE)
-                } else {
-                    Scroller::pulses(SCROLL_UNITS_PER_LINE)
-                },
-                precise_scroll,
-                buttons: 0,
-            },
+            Self::new(stream, cipher, size, file_capabilities, precise_scroll),
             ServerInfo { size, name },
         ))
+    }
+
+    fn new(
+        stream: Metered<TcpStream>,
+        cipher: Records,
+        size: Extent,
+        file_capabilities: file_transfer::Capabilities,
+        precise_scroll: bool,
+    ) -> Self {
+        Self {
+            stream,
+            cipher,
+            wire: Vec::new(),
+            output: VecDeque::new(),
+            output_offset: 0,
+            fallback: Decoder::new(size),
+            cursor_cache: cursor::Cache::default(),
+            cursor: None,
+            pasteboard: pasteboard::Incoming::default(),
+            clipboard_enabled: false,
+            clipboard_requested: None,
+            clipboard: None,
+            files: file_transfer::Transfer::new(file_capabilities),
+            file_wire: Vec::new(),
+            file_remaining: 0,
+            scroller: if precise_scroll {
+                Scroller::precise(SCROLL_UNITS_PER_LINE)
+            } else {
+                Scroller::pulses(SCROLL_UNITS_PER_LINE)
+            },
+            precise_scroll,
+            buttons: 0,
+        }
+    }
+
+    /// Follows the Mac's display size. The fallback decoder only keeps the Mac's zlib streams in
+    /// step (its pixels are never shown), so a stale size would end the session on a larger rectangle.
+    fn resize_fallback(&mut self, size: Extent) {
+        if u64::from(size.width) * u64::from(size.height) <= HEVC_MAX_PIXELS
+            && self.fallback.frame.size != size
+        {
+            self.fallback.frame.resize(size);
+        }
     }
 
     pub fn precise_scroll(&self) -> bool {
@@ -643,6 +664,7 @@ impl Channel {
                                     u32::from(u16::from_be_bytes([data[6], data[7]])),
                                     u32::from(u16::from_be_bytes([data[8], data[9]])),
                                 )?;
+                                self.resize_fallback(backing);
                                 notices.push(Notice::Layout { scaled, backing });
                             } else if let Some(size) = offers::canvas(&data)? {
                                 notices.push(Notice::Canvas(size));
@@ -667,6 +689,7 @@ impl Channel {
                                 u32::from(u16::from_be_bytes([header[4], header[5]])),
                                 u32::from(u16::from_be_bytes([header[6], header[7]])),
                             )?;
+                            self.resize_fallback(size);
                             notices.push(Notice::Layout {
                                 scaled: size,
                                 backing: size,
@@ -725,4 +748,76 @@ pub(super) fn wait_canvas(
         "the Mac did not accept HEVC streaming; this requires a compatible Mac with an active desktop"
             .into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use flate2::{Compression, write::ZlibEncoder};
+
+    use super::*;
+
+    fn update(rectangles: &[([u16; 4], i32, &[u8])]) -> Vec<u8> {
+        let mut body = vec![0, 0];
+        body.extend_from_slice(&(rectangles.len() as u16).to_be_bytes());
+        for ([x, y, width, height], encoding, data) in rectangles {
+            for value in [x, y, width, height] {
+                body.extend_from_slice(&value.to_be_bytes());
+            }
+            body.extend_from_slice(&encoding.to_be_bytes());
+            body.extend_from_slice(data);
+        }
+        body
+    }
+
+    #[test]
+    fn fallback_rectangles_follow_the_macs_display_size() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut channel = Channel::new(
+            Metered {
+                inner: stream,
+                counters: crate::telemetry::Counters::new(),
+            },
+            Records::new(&[0; 16], &[0; 36]).unwrap(),
+            Extent::new(32, 24).unwrap(),
+            file_transfer::Capabilities::default(),
+            false,
+        );
+        // Like the Mac, keep one zlib stream across rectangles.
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::fast());
+        let mut rectangle = |width: u16, height: u16| {
+            zlib.write_all(&vec![7; usize::from(width) * usize::from(height) * 4])
+                .unwrap();
+            zlib.flush().unwrap();
+            let compressed = std::mem::take(zlib.get_mut());
+            let mut data = (compressed.len() as u32).to_be_bytes().to_vec();
+            data.extend_from_slice(&compressed);
+            data
+        };
+        let mut notices = Vec::new();
+
+        let mut layout = vec![0; 20];
+        layout[..10].copy_from_slice(&[0, 1, 0, 32, 0, 24, 0, 64, 0, 48]);
+        let mut message = 20_u16.to_be_bytes().to_vec();
+        message.extend_from_slice(&layout);
+        channel
+            .message(&update(&[([0; 4], 1105, &message)]), &mut notices)
+            .unwrap();
+        let wide = rectangle(64, 48);
+        channel
+            .message(&update(&[([0, 0, 64, 48], 6, &wide)]), &mut notices)
+            .unwrap();
+
+        channel
+            .message(&update(&[([0, 0, 80, 60], -223, &[])]), &mut notices)
+            .unwrap();
+        let wider = rectangle(80, 60);
+        channel
+            .message(&update(&[([0, 0, 80, 60], 6, &wider)]), &mut notices)
+            .unwrap();
+        assert_eq!(channel.fallback.frame.size, Extent::new(80, 60).unwrap());
+        assert_eq!(notices.len(), 2);
+    }
 }
