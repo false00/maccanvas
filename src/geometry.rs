@@ -67,6 +67,18 @@ pub struct Viewport {
 
 impl Viewport {
     pub fn fit(source: Extent, width: f32, height: f32, dpi: f32) -> Result<Self> {
+        Self::fit_to(source, width, height, dpi, false)
+    }
+
+    /// Fits `source` in the canvas, keeping its aspect ratio. Desktops smaller than the canvas
+    /// stay at their native size unless `enlarge` is set.
+    pub fn fit_to(
+        source: Extent,
+        width: f32,
+        height: f32,
+        dpi: f32,
+        enlarge: bool,
+    ) -> Result<Self> {
         if !width.is_finite()
             || !height.is_finite()
             || !dpi.is_finite()
@@ -78,8 +90,8 @@ impl Viewport {
         }
         let dpi = f64::from(dpi);
         let factor = (f64::from(width) * dpi / f64::from(source.width))
-            .min(f64::from(height) * dpi / f64::from(source.height))
-            .min(1.0);
+            .min(f64::from(height) * dpi / f64::from(source.height));
+        let factor = if enlarge { factor } else { factor.min(1.0) };
         let pixels = Extent::new(
             (f64::from(source.width) * factor).floor().max(1.0) as u32,
             (f64::from(source.height) * factor).floor().max(1.0) as u32,
@@ -165,6 +177,23 @@ mod tests {
         let view = Viewport::fit(Extent::new(1280, 720).unwrap(), 2560.0, 1440.0, 1.0).unwrap();
         assert_eq!(view.pixels, Extent::new(1280, 720).unwrap());
         assert_eq!(view.left, 640.0);
+    }
+
+    #[test]
+    fn smaller_desktops_can_enlarge_to_fill_the_canvas_and_still_map_clicks() {
+        let source = Extent::new(1280, 720).unwrap();
+        let view = Viewport::fit_to(source, 1280.0, 800.0, 2.0, true).unwrap();
+        assert_eq!(view.pixels, Extent::new(2560, 1440).unwrap());
+        assert_eq!((view.left, view.top), (0.0, 40.0));
+        assert_eq!(view.to_remote(640.0, 400.0, false), Some((640, 360)));
+        assert_eq!(view.to_remote(1279.5, 759.5, false), Some((1279, 719)));
+        assert_eq!(view.to_remote(640.0, 20.0, false), None);
+        let larger =
+            Viewport::fit_to(Extent::new(3840, 2160).unwrap(), 2560.0, 1440.0, 1.0, true).unwrap();
+        assert_eq!(
+            larger,
+            Viewport::fit(larger.source, 2560.0, 1440.0, 1.0).unwrap()
+        );
     }
 
     #[test]

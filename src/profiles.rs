@@ -117,6 +117,8 @@ pub struct Settings {
     pub version: u32,
     pub profiles: Vec<Profile>,
     pub ctrl_as_command: bool,
+    #[serde(default = "enabled")]
+    pub windows_word_editing: bool,
     #[serde(default = "default_scroll_speed")]
     pub scroll_speed_percent: u16,
     #[serde(default, rename = "hello_for_all_connections", skip_serializing)]
@@ -127,6 +129,10 @@ pub struct Settings {
     pub sidebar_open: bool,
     #[serde(default = "enabled")]
     pub show_fps: bool,
+    #[serde(default)]
+    pub fit_smaller_desktops: bool,
+    #[serde(default)]
+    pub confine_pointer: bool,
     #[serde(default)]
     pub streaming: StreamSettings,
     #[serde(default)]
@@ -153,11 +159,14 @@ impl Default for Settings {
             version: 1,
             profiles: Vec::new(),
             ctrl_as_command: true,
+            windows_word_editing: true,
             scroll_speed_percent: DEFAULT_SCROLL_SPEED,
             legacy_hello_for_all: None,
             legacy_dark_theme: None,
             sidebar_open: true,
             show_fps: true,
+            fit_smaller_desktops: false,
+            confine_pointer: false,
             streaming: StreamSettings::default(),
             audio: crate::audio::Settings::default(),
             clipboard_enabled: false,
@@ -261,6 +270,9 @@ mod tests {
         let mut settings: Settings =
             serde_json::from_str(r#"{"version":1,"profiles":[],"ctrl_as_command":true}"#).unwrap();
         assert_eq!(settings.scroll_speed_percent, 100);
+        assert!(settings.windows_word_editing);
+        assert!(!settings.fit_smaller_desktops);
+        assert!(!settings.confine_pointer);
         for (percent, valid) in [(1, true), (37, true), (500, true), (0, false), (501, false)] {
             settings.scroll_speed_percent = percent;
             assert_eq!(settings.validate().is_ok(), valid, "{percent}%");

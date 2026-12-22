@@ -96,6 +96,7 @@ struct State {
     last_displayed_frame: u64,
     theme_checked: Instant,
     updater: Updater,
+    pointer_clip: Option<windows::Win32::Foundation::RECT>,
 }
 
 impl State {
@@ -116,6 +117,9 @@ impl State {
         self.audit.event("configuration.saved", Level::Info, json!({
             "profile.count":self.settings.profiles.len(), "ui.sidebar_open":self.settings.sidebar_open,
             "ui.show_fps":self.settings.show_fps, "input.ctrl_as_command":self.settings.ctrl_as_command,
+            "input.windows_word_editing":self.settings.windows_word_editing,
+            "input.confine_pointer":self.settings.confine_pointer,
+            "ui.fit_smaller_desktops":self.settings.fit_smaller_desktops,
             "input.scroll_speed_percent":self.settings.scroll_speed_percent,
             "rfb.streaming":self.settings.streaming,
             "audio.playback":self.settings.audio,
@@ -314,6 +318,9 @@ fn select(app: &App, state: &Rc<RefCell<State>>, index: Option<usize>) -> Result
 fn preferences(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     let mut state = state.borrow_mut();
     state.settings.ctrl_as_command = app.get_ctrl_as_command();
+    state.settings.windows_word_editing = app.get_word_editing();
+    state.settings.confine_pointer = app.get_confine_pointer();
+    state.settings.fit_smaller_desktops = app.get_fit_smaller_desktops();
     state.settings.sidebar_open = app.get_sidebar_open();
     state.settings.show_fps = app.get_show_fps();
     state.persist()
@@ -337,7 +344,13 @@ fn refresh_layout(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
         let Some(size) = state.source_size else {
             return Ok(());
         };
-        let viewport = Viewport::fit(size, width, height, dpi)?;
+        let viewport = Viewport::fit_to(
+            size,
+            width,
+            height,
+            dpi,
+            state.settings.fit_smaller_desktops,
+        )?;
         state.layout = (width, height, dpi);
         state.viewport = Some(viewport);
         state.ticket += 1;
@@ -1046,6 +1059,75 @@ fn begin_explorer_drag(app: &App, state: &mut State) -> Result<Option<NativeDrag
     Ok(Some(drag))
 }
 
+/// Lifts the pointer clip only while it is still the one MacCanvas set: `ClipCursor` is global,
+/// and an app that has just come to the front may already have set its own.
+fn release_pointer_clip(
+    clip: &mut Option<windows::Win32::Foundation::RECT>,
+) -> windows::core::Result<()> {
+    use windows::Win32::{
+        Foundation::RECT,
+        UI::WindowsAndMessaging::{ClipCursor, GetClipCursor},
+    };
+
+    if let Some(ours) = clip.take() {
+        let mut current = RECT::default();
+        unsafe { GetClipCursor(&mut current) }?;
+        if current == ours {
+            unsafe { ClipCursor(None) }?;
+        }
+    }
+    Ok(())
+}
+
+/// Keeps the Windows pointer on the full-screen Mac, if the user asked for it, while MacCanvas is
+/// in front. A Mac file drag frees it so the file can be dropped onto Explorer.
+fn confine_pointer(app: &App, state: &mut State) -> Result<()> {
+    use windows::Win32::{
+        Foundation::{HWND, POINT, RECT},
+        Graphics::Gdi::ClientToScreen,
+        UI::WindowsAndMessaging::{ClipCursor, GetClientRect, GetClipCursor},
+    };
+
+    if !app.get_confine_pointer() && state.pointer_clip.is_none() {
+        return Ok(());
+    }
+    let failed = |error: windows::core::Error| {
+        Error::Display(format!(
+            "Could not keep the pointer on the Mac screen. {error}"
+        ))
+    };
+    let owner = window_handle(app)?;
+    let wanted = app.get_confine_pointer()
+        && app.get_immersive()
+        && state.remote_drag_name.is_none()
+        && native::foreground(owner);
+    if !wanted {
+        return release_pointer_clip(&mut state.pointer_clip).map_err(failed);
+    }
+    let window = HWND(owner as *mut _);
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: Windows writes into valid RECT and POINT values for this window.
+    unsafe { GetClientRect(window, &mut client) }.map_err(failed)?;
+    if !unsafe { ClientToScreen(window, &mut origin) }.as_bool() {
+        return Err(failed(windows::core::Error::from_thread()));
+    }
+    let bounds = RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + client.right,
+        bottom: origin.y + client.bottom,
+    };
+    let mut current = RECT::default();
+    unsafe { GetClipCursor(&mut current) }.map_err(failed)?;
+    // Windows drops the clip on some focus changes, so reapply it whenever it differs.
+    if current != bounds {
+        unsafe { ClipCursor(Some(&bounds)) }.map_err(failed)?;
+    }
+    state.pointer_clip = Some(bounds);
+    Ok(())
+}
+
 fn drop_windows_file(app: &App, state: &State, path: &std::path::Path) -> Result<()> {
     use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
 
@@ -1302,6 +1384,9 @@ pub fn run(
     app.set_motion_enabled(theme::motion_enabled()?);
     app.set_glass_enabled(theme::glass_enabled()?);
     app.set_ctrl_as_command(settings.ctrl_as_command);
+    app.set_word_editing(settings.windows_word_editing);
+    app.set_confine_pointer(settings.confine_pointer);
+    app.set_fit_smaller_desktops(settings.fit_smaller_desktops);
     app.set_scroll_speed(f32::from(settings.scroll_speed_percent));
     app.set_sidebar_open(settings.sidebar_open || settings.profiles.is_empty());
     app.set_show_fps(settings.show_fps);
@@ -1391,6 +1476,7 @@ pub fn run(
         last_displayed_frame: 0,
         theme_checked: Instant::now(),
         updater,
+        pointer_clip: None,
     }));
     let render_state = state.clone();
     let render_app = app.as_weak();
@@ -1846,6 +1932,37 @@ pub fn run(
         }
     });
     let weak = app.as_weak();
+    let forget_state = state.clone();
+    app.on_forget_login(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let result = (|| -> Result<()> {
+            let mut state = forget_state.borrow_mut();
+            let index = state
+                .selected
+                .ok_or_else(|| Error::Configuration("Select a machine first".into()))?;
+            let id = state.settings.profiles[index].id;
+            (AuditedVault {
+                scope: &state.audit,
+            })
+            .delete(id)?;
+            state.settings.profiles[index].has_saved_credentials = false;
+            state.persist()
+        })();
+        match result {
+            Ok(()) => {
+                app.set_has_saved(false);
+                app.set_use_saved(false);
+                app.set_remember_password(false);
+                model(&app, &forget_state.borrow());
+                app.set_status(
+                    "Saved login removed. This Mac's address and login method can be changed."
+                        .into(),
+                );
+            }
+            Err(error) => notify(&app, error),
+        }
+    });
+    let weak = app.as_weak();
     let preference_state = state.clone();
     app.on_save_preferences(move || {
         if let Some(app) = weak.upgrade()
@@ -2036,12 +2153,24 @@ pub fn run(
                     _ => (),
                 }
             }
-            let modifiers = [
-                event.modifiers.shift,
-                event.modifiers.control && !app.get_ctrl_as_command(),
-                event.modifiers.alt,
-                event.modifiers.meta || (event.modifiers.control && app.get_ctrl_as_command()),
-            ];
+            let symbol = keysym(event.text.as_str());
+            // A word key keeps Option while it is held, so its auto-repeat and release match.
+            let word_key = if down {
+                symbol.is_some_and(input::word_edit_key)
+            } else {
+                state.keys.values().copied().any(input::word_edit_key)
+            };
+            let modifiers = input::mac_modifiers(
+                input::WindowsModifiers {
+                    shift: event.modifiers.shift,
+                    control: event.modifiers.control,
+                    alt: event.modifiers.alt,
+                    windows: event.modifiers.meta,
+                },
+                app.get_ctrl_as_command(),
+                app.get_word_editing(),
+                word_key,
+            );
             for (index, keysym) in [input::SHIFT, input::CONTROL, input::OPTION, input::COMMAND]
                 .into_iter()
                 .enumerate()
@@ -2054,7 +2183,7 @@ pub fn run(
                     state.modifiers[index] = modifiers[index];
                 }
             }
-            if let Some(symbol) = keysym(event.text.as_str()) {
+            if let Some(symbol) = symbol {
                 let identifier = if symbol <= 255 {
                     char::from_u32(symbol)
                         .unwrap_or('\0')
@@ -2334,6 +2463,7 @@ pub fn run(
                 tick_clipboard(&app, &mut timer_state.borrow_mut())?;
                 files_ui::tick(&app,&mut timer_state.borrow_mut())?;
                 tick_video(&app, &timer_state)?;
+                confine_pointer(&app, &mut timer_state.borrow_mut())?;
                 let explorer_drag = begin_explorer_drag(&app, &mut timer_state.borrow_mut())?;
                 if let Some(drag) = explorer_drag {
                     let weak = app.as_weak();
@@ -2418,8 +2548,12 @@ pub fn run(
             }
         },
     );
-    app.run()
-        .map_err(|error| Error::Display(error.to_string()))?;
+    let ran = app.run();
+    // Never leave the Windows pointer trapped after the window closes.
+    if let Err(error) = release_pointer_clip(&mut state.borrow_mut().pointer_clip) {
+        eprintln!("MacCanvas pointer release failed: {error}");
+    }
+    ran.map_err(|error| Error::Display(error.to_string()))?;
     let save_pending = state.borrow_mut().settings_persist_at.take().is_some();
     if save_pending {
         state.borrow().persist()?;
@@ -2566,7 +2700,20 @@ mod tests {
         overlays(false);
 
         let reveal = LogicalPosition::new(608.0, 20.0);
+        // Passing through the top center doesn't reveal the controls; resting there does.
         move_to(reveal);
+        overlays(false);
+        advance(200);
+        overlays(false);
+        move_to(LogicalPosition::new(700.0, 20.0));
+        overlays(false);
+        advance(300);
+        overlays(false);
+        move_to(reveal);
+        overlays(false);
+        advance(249);
+        overlays(false);
+        advance(1);
         overlays(true);
         click(reveal);
         assert_eq!((remote_presses.get(), exit_requests.get()), (3, 0));
@@ -2590,13 +2737,81 @@ mod tests {
             "ripple should spread outward: {splash}, {spreading}, {wide}"
         );
         advance(600);
-        assert_eq!(reach(&overlays(false)), 0);
+        assert_eq!(
+            reach(&overlays(true)),
+            0,
+            "the ripple ends as the controls start sliding away"
+        );
+        advance(180);
+        overlays(false);
 
         move_to(reveal);
+        overlays(false);
+        advance(250);
+        overlays(false);
+        advance(180);
         overlays(true);
         move_to(exit);
         click(exit);
         assert_eq!((remote_presses.get(), exit_requests.get()), (3, 1));
+    }
+
+    #[test]
+    fn narrow_windows_keep_disconnect_on_screen_and_tooltips_keep_buttons_clickable() {
+        use slint::{
+            LogicalPosition, PhysicalSize, Rgb8Pixel,
+            platform::{
+                Platform, PointerEventButton, WindowAdapter, WindowEvent,
+                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+                update_timers_and_animations,
+            },
+        };
+        use std::cell::Cell;
+
+        struct Headless(Rc<MinimalSoftwareWindow>);
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
+        let app = App::new().unwrap();
+        app.show().unwrap();
+        app.set_motion_enabled(false);
+        app.set_connected(true);
+        let disconnects = Rc::new(Cell::new(0));
+        let counter = disconnects.clone();
+        app.on_disconnect_requested(move || counter.set(counter.get() + 1));
+        let full_screens = Rc::new(Cell::new(0));
+        let counter = full_screens.clone();
+        app.on_fullscreen_requested(move || counter.set(counter.get() + 1));
+        let click = |x| {
+            let position = LogicalPosition::new(x, 46.0);
+            let button = PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+
+        for (round, hevc) in [false, true].into_iter().enumerate() {
+            app.set_hevc_active(hevc);
+            window.set_size(PhysicalSize::new(820, 560));
+            update_timers_and_animations();
+            let mut pixels = vec![Rgb8Pixel::default(); 820 * 560];
+            window.request_redraw();
+            window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, 820);
+            });
+            // At the minimum width, the toolbar's right end must still be Disconnect, with
+            // Full screen (which has a tooltip) just before it.
+            click(780.0);
+            assert_eq!(disconnects.get(), round + 1, "Disconnect, hevc: {hevc}");
+            click(674.0);
+            assert_eq!(full_screens.get(), round + 1, "Full screen, hevc: {hevc}");
+        }
     }
 
     #[test]

@@ -22,7 +22,7 @@ One portable viewer. No extra DLLs or subscription.
 - **HEVC performance modes:** Apple's H.265 stream at up to 30 or 60 FPS, with encrypted control/video, a custom bitrate ceiling, Windows-selected GPU decoding, and a bundled native fallback.
 - **Mac audio:** optional HEVC-session playback through your Windows output, with local volume and mute controls.
 - **Quality controls:** lossless VNC and JPEG options, maximum update rate, and a VNC bandwidth target, with an in-app comparison guide.
-- **Familiar controls:** mouse, keyboard, smooth Windows-sensitive scrolling with an adjustable Mac scroll speed, full screen, and optional Ctrl-to-Command shortcuts.
+- **Familiar controls:** mouse, keyboard, smooth Windows-sensitive scrolling with an adjustable Mac scroll speed, full screen, and optional Ctrl-to-Command shortcuts that keep Windows word editing.
 - **Glass-inspired appearance:** black/charcoal in dark mode, Apple-style whites and grays in light mode, and system-blue controls. Follows Windows appearance preferences.
 - **Easy updates:** checks the official release on launch and prompts before a verified, one-click update and restart.
 - **Clipboard and files:** text, links, images, rich text, and file drag and drop in High Performance mode, plus opt-in VNC text sharing and verified SFTP transfers.
@@ -80,8 +80,15 @@ Mac VNC screen and input traffic is not encrypted, even with Mac account login.
 The **Exit full screen** button and bandwidth/FPS display hide after three
 seconds away from the exit button and the reveal area. Just before they hide,
 water-drop ripples spread from the top center of the screen, below the camera.
-Hover there to bring the controls back. The ripples hold still when Windows
-animations are off, and neither they nor the reveal area block clicks to the Mac.
+Rest the pointer there for a moment to slide the controls back; passing through
+on the way across the Mac's menu bar doesn't reveal them. The ripples hold still
+when Windows animations are off, and neither they nor the reveal area block
+clicks to the Mac.
+
+With several monitors, enable **Keep the pointer on the Mac screen in full
+screen** in the sidebar so the pointer can't slip onto another monitor at the
+Mac's screen edges, Dock, or hot corners. It applies only while MacCanvas is in
+front in full screen, and it lets go while you drag a Mac file out to Explorer.
 
 ## Scrolling
 
@@ -99,10 +106,23 @@ and precision-touchpad scrolling reaches Mac apps as a trackpad gesture.
 Standard VNC, and Macs without precise scrolling, receive evenly paced wheel
 steps instead.
 
+## Keyboard
+
+With **Ctrl shortcuts act as Command** enabled, Ctrl shortcuts such as Ctrl+C,
+Ctrl+V, and Ctrl+F reach the Mac as Command shortcuts. Word editing keeps its
+Windows meaning: Ctrl+Left/Right move by word, and Ctrl+Backspace/Delete delete
+a word, because MacCanvas sends Option for those keys, exactly as Alt does. Add
+Shift to select by word. Clear **Ctrl+arrows, Backspace and Delete work by
+word, as in Windows** in the sidebar to send Command for them instead.
+
 ## Quality and statistics
 
 Open **Quality** before or during a connection. The default is **HEVC / H.265
 at up to 60 FPS**, with adaptive bitrate. Existing saved choices are preserved.
+
+A Mac screen smaller than the window stays at its native size for the sharpest
+picture. To fill the window instead, for example a 1080p Mac on a high-DPI
+Windows display, enable **Enlarge smaller Mac screens to fill the window**.
 
 Methods are listed in recommended order: **HEVC 60, HEVC 30, Auto, ZRLE, Tight,
 Tight + JPEG, Hextile, Zlib, Raw, RRE, CoRRE**, with CopyRect available for VNC.
@@ -197,7 +217,8 @@ Screen Sharing connection by default. Copy and paste with Ctrl+C and Ctrl+V in
 the Mac window as usual. Both directions support Unicode text, URLs, PNG images,
 and RTF in apps that provide or accept those formats. The toolbar shows
 **Clipboard: On** or **Off**; to keep the clipboards separate, open it and clear
-**Share clipboard with Mac**. The choice is remembered for all Macs.
+**Share clipboard with Mac**. The choice is remembered for all Macs. In a narrow
+window, toolbar buttons show only their icons; hover over one for its name.
 
 For a standard VNC session, click **Copy Mac** to open the Clipboard panel and
 enable optional VNC text sharing. Standard VNC supports Latin-1. Unicode
@@ -232,9 +253,11 @@ You may instead enter credentials manually; this does not unlock the saved login
 Unsaved credentials stay in zeroizing process memory only while connected, so
 stream-mode changes can reconnect without saving them. Disconnecting clears them.
 
-Delete a Mac in the app to remove its saved credential. Saved logins are tied to
-their original address. Hello is an app approval gate, not extra vault encryption:
-other software running as your Windows user may access generic Windows credentials.
+Delete a Mac in the app, or choose **Forget saved login** on its locked login,
+to remove its saved credential. Saved logins are tied to their original address;
+forget the login to change a Mac's address, port, or login method. Hello is an
+app approval gate, not extra vault encryption: other software running as your
+Windows user may access generic Windows credentials.
 
 ## Security logging
 
@@ -258,7 +281,8 @@ Close MacCanvas, then:
 ```
 
 The managed application and its Desktop and Start-menu shortcuts are removed. Profiles, credentials, downloaded audio components, and audit logs are
-preserved; delete saved Macs in the app first to remove their logins.
+preserved; delete saved Macs, or forget their saved logins, in the app first to
+remove their logins.
 For a portable copy, delete the executable.
 
 ## Build and credits
