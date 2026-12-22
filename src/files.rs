@@ -54,6 +54,7 @@ try {
     } catch (ignored) {}
     stage = "load_appkit"; ObjC.import("AppKit");
     stage = "open_pasteboard"; var pasteboard = $.NSPasteboard.generalPasteboard;
+    if (pasteboard.isNil()) { reason = "pasteboard_unavailable"; throw Error("The pasteboard is unavailable"); }
     stage = "read_plain_text"; var text = pasteboard.stringForType($.NSPasteboardTypeString);
     stage = "check_plain_text";
     if (text.isNil()) { reason = "no_plain_text"; throw Error("No plain text is available"); }
@@ -81,6 +82,7 @@ try {
     stage = "decode_input"; var text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
     if (text.isNil()) { reason = "invalid_utf8"; throw Error("Invalid UTF-8 input"); }
     stage = "open_pasteboard"; var pasteboard = $.NSPasteboard.generalPasteboard;
+    if (pasteboard.isNil()) { reason = "pasteboard_unavailable"; throw Error("The pasteboard is unavailable"); }
     stage = "clear_pasteboard"; pasteboard.clearContents;
     stage = "write_plain_text";
     if (!pasteboard.setStringForType(text, $.NSPasteboardTypeString)) { reason = "write_rejected"; throw Error("Cannot set plain text"); }
@@ -112,6 +114,7 @@ enum ClipboardStage {
 #[serde(rename_all = "snake_case")]
 enum ClipboardReason {
     NoPlainText,
+    PasteboardUnavailable,
     InvalidUtf8,
     WriteRejected,
     TypeError,
@@ -148,6 +151,9 @@ impl ClipboardDiagnostic {
         let detail = match self.reason {
             ClipboardReason::NoPlainText => {
                 "The Mac clipboard has no plain text. Copy some text on the Mac and retry."
+            }
+            ClipboardReason::PasteboardUnavailable => {
+                "The Mac pasteboard is unavailable to this SSH session."
             }
             ClipboardReason::InvalidUtf8 => "The Mac clipboard helper rejected its UTF-8 input.",
             ClipboardReason::WriteRejected => "The Mac pasteboard rejected the text write.",
@@ -1202,6 +1208,36 @@ async fn remote_hash(
     after_close(result, closed, scope)
 }
 
+// A clipboard step may stay quiet this long; the whole exchange has its own limit.
+const CLIPBOARD_STEP: Duration = Duration::from_secs(20);
+const CLIPBOARD_LIMIT: Duration = Duration::from_secs(120);
+
+/// Resolves once the operation is cancelled or SSH is closing. Cancel is a plain flag set by the
+/// UI thread, so it is polled to stop promptly even while the Mac sends nothing.
+async fn cancelled(control: &Control) {
+    while control.check().is_ok() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn clipboard_step<T, E>(
+    control: &Control,
+    deadline: tokio::time::Instant,
+    step: impl Future<Output = std::result::Result<T, E>>,
+) -> Result<T>
+where
+    Error: From<E>,
+{
+    let limit = deadline.min(tokio::time::Instant::now() + CLIPBOARD_STEP);
+    tokio::select! {
+        result = tokio::time::timeout_at(limit, step) => match result {
+            Ok(result) => result.map_err(Error::from),
+            Err(_) => Err(Error::Transfer("The Mac clipboard helper timed out".into())),
+        },
+        () = cancelled(control) => Err(Error::Cancelled),
+    }
+}
+
 async fn mac_clipboard(
     ssh: &client::Handle<HostVerifier>,
     input: Option<Zeroizing<String>>,
@@ -1214,15 +1250,22 @@ async fn mac_clipboard(
         clipboard::validate(text, true)?;
     }
     scope.critical("ssh.clipboard.requested",Level::Info,json!({"clipboard.direction":if sending { "windows_to_mac" } else { "mac_to_windows" },"clipboard.encoding":"utf8","network.encrypted":true}))?;
-    let mut channel = ssh.channel_open_session().await?;
-    let result = tokio::time::timeout(Duration::from_secs(20),async {
-        channel.exec(true,if sending { WRITE_CLIPBOARD } else { READ_CLIPBOARD }).await?;
-        if let Some(text) = &input { channel.data(text.as_bytes()).await?; }
-        channel.eof().await?;
+    let deadline = tokio::time::Instant::now() + CLIPBOARD_LIMIT;
+    let mut channel = clipboard_step(control, deadline, ssh.channel_open_session()).await?;
+    let result = async {
+        let command = if sending { WRITE_CLIPBOARD } else { READ_CLIPBOARD };
+        clipboard_step(control, deadline, channel.exec(true, command)).await?;
+        for chunk in input.iter().flat_map(|text| text.as_bytes().chunks(CHUNK)) {
+            clipboard_step(control, deadline, channel.data(chunk)).await?;
+        }
+        clipboard_step(control, deadline, channel.eof()).await?;
         let mut output = Zeroizing::new(Vec::new());
         let mut status = None;
         let mut stderr = Zeroizing::new(Vec::new());
-        while let Some(message) = channel.wait().await {
+        while let Some(message) =
+            clipboard_step(control, deadline, async { Ok::<_, Error>(channel.wait().await) })
+                .await?
+        {
             control.check()?;
             match message {
                 ChannelMsg::Data { data } => {
@@ -1267,8 +1310,13 @@ async fn mac_clipboard(
             "clipboard.helper.diagnostic_bytes":stderr.len(),"event.outcome":"success",
         }))?;
         Ok(output)
-    }).await.map_err(|_| Error::Transfer("The Mac clipboard helper timed out".into()))?;
-    let closed = channel.close().await.map_err(Error::from);
+    }
+    .await;
+    // Close even after a timeout or cancel, without letting a stalled Mac hold the SSH session.
+    let closed = tokio::time::timeout(Duration::from_secs(3), channel.close())
+        .await
+        .map_err(|_| Error::Transfer("The Mac clipboard channel did not close".into()))
+        .and_then(|closed| closed.map_err(Error::from));
     match result {
         Ok(output) => {
             closed?;
@@ -1334,6 +1382,13 @@ mod tests {
         assert!(type_error.message().contains("CheckPlainText"));
         assert!(type_error.message().contains("-2700"));
         assert!(type_error.message().contains("SSH does not match"));
+        let unavailable = ClipboardDiagnostic::parse(br#"MACCANVAS_CLIPBOARD_DIAGNOSTIC={"version":1,"stage":"open_pasteboard","reason":"pasteboard_unavailable","error_code":null,"desktop_session":false,"same_desktop_account":null}"#).unwrap();
+        assert!(unavailable.message().contains("pasteboard is unavailable"));
+        assert!(
+            unavailable
+                .message()
+                .contains("No logged-in console desktop")
+        );
     }
 
     #[test]
