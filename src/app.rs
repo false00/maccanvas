@@ -1279,6 +1279,12 @@ pub fn run(
     };
     let path = directory.join("settings.json");
     let settings = Settings::load(&path)?;
+    // A native transparent surface can show through to the Windows desktop in fullscreen.
+    slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .with_winit_window_attributes_hook(|attributes| attributes.with_transparent(false))
+        .select()
+        .map_err(|error| Error::Display(error.to_string()))?;
     let app = App::new().map_err(|error| Error::Display(error.to_string()))?;
     app.set_dark_theme(match preview_theme {
         Some(dark) => dark,
