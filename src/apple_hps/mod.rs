@@ -598,6 +598,7 @@ impl Client {
                 self.assembler.push(packet, now)?;
             } else if self.last_frame.elapsed() > Duration::from_secs(2) {
                 self.selected = None;
+                self.highest = 0;
                 self.selection_at = now + Duration::from_millis(400);
                 self.candidates.clear();
                 self.counts.clear();
@@ -631,6 +632,7 @@ impl Client {
         self.decoder = native_hevc::Decoder::new().map_err(failed)?;
         self.assembler.reset();
         self.selected = None;
+        self.highest = 0;
         self.candidates.clear();
         self.counts.clear();
         self.candidate_bytes = 0;
@@ -764,6 +766,7 @@ impl Client {
                         self.channel.send(&self.configuration)?;
                         self.receiver.reset();
                         self.selected = None;
+                        self.highest = 0;
                         self.selection_at = now + Duration::from_millis(400);
                         self.candidates.clear();
                         self.counts.clear();
