@@ -48,6 +48,58 @@ component TrafficPlot inherits Rectangle {
     }
 }
 
+// A soft wave band on a circle centered on (center-x, 0): faint crest, trough, then a bright leading crest.
+component RippleWave inherits Rectangle {
+    in property <length> center-x;
+    in property <float> progress;
+    in property <float> strength: 1;
+    private property <float> spread: 1 - (1 - root.progress) * (1 - root.progress);
+    private property <length> radius: 8px + 86px * root.spread;
+    private property <float> band: min(0.95, (10px + 16px * root.spread) / root.radius);
+    private property <float> fade: root.strength * min(1, root.progress / 0.06) * Math.pow(1 - root.progress, 1.3);
+    visible: root.progress > 0 && root.progress < 1;
+    x: root.center-x - root.radius; y: -root.radius;
+    width: 2 * root.radius; height: self.width;
+    // Fill only the circle, and end on a fully transparent span: the GPU renderer stretches
+    // the gradient's last texel, which is never fully transparent, across the remaining box.
+    border-radius: root.radius;
+    background: @radial-gradient(circle root.radius,
+        #f2fbff00 0, #f2fbff00 1 - root.band,
+        #f2fbff.with-alpha(0.25 * root.fade) 1 - 0.8 * root.band,
+        #021c2a.with-alpha(0.45 * root.fade) 1 - 0.52 * root.band,
+        #f2fbff.with-alpha(0.92 * root.fade) 1 - 0.2 * root.band,
+        #f2fbff00 0.985, #f2fbff00 1);
+}
+
+component RippleSplash inherits Rectangle {
+    in property <length> center-x;
+    in property <float> progress;
+    private property <length> radius: 3px + 11px * (1 - (1 - root.progress) * (1 - root.progress));
+    private property <float> fade: (1 - root.progress) * (1 - root.progress);
+    visible: root.progress < 1;
+    x: root.center-x - root.radius; y: -root.radius;
+    width: 2 * root.radius; height: self.width;
+    border-radius: root.radius;
+    background: @radial-gradient(circle root.radius,
+        #ffffff.with-alpha(0.8 * root.fade) 0,
+        #dff6ff.with-alpha(0.45 * root.fade) 0.5,
+        #dff6ff00 1);
+}
+
+// Water-drop ripples spreading from the top center, where hovering reveals the controls.
+component FullscreenRevealHint inherits Rectangle {
+    in property <duration> started-at;
+    in property <bool> motion: true;
+    // Reduced motion keeps a still ripple on screen instead of animating it.
+    private property <duration> elapsed: root.motion ? animation-tick() - root.started-at : 520ms;
+    width: 200px; height: 96px;
+    clip: true;
+    RippleWave { center-x: root.width / 2; progress: clamp((root.elapsed - 30ms) / 1300ms, 0, 1); }
+    RippleWave { center-x: root.width / 2; progress: clamp((root.elapsed - 230ms) / 1300ms, 0, 1); strength: 0.72; }
+    RippleWave { center-x: root.width / 2; progress: clamp((root.elapsed - 430ms) / 1300ms, 0, 1); strength: 0.5; }
+    RippleSplash { center-x: root.width / 2; progress: clamp(root.elapsed / 260ms, 0, 1); }
+}
+
 export component App inherits Window {
     title: "MacCanvas";
     icon: @image-url("../assets/logo.svg");
@@ -81,6 +133,11 @@ export component App inherits Window {
     in property <bool> connected: false;
     in property <bool> connecting: false;
     in property <bool> immersive: false;
+    in property <bool> fullscreen-reveal-hovered: false;
+    private property <bool> fullscreen-controls-hidden: false;
+    private property <bool> fullscreen-controls-visible: root.immersive && !root.fullscreen-controls-hidden;
+    private property <bool> fullscreen-hide-pending: root.fullscreen-controls-visible && !root.fullscreen-reveal-hovered && !exit-fullscreen.interacting;
+    private property <duration> fullscreen-hint-started-at: 0ms;
     in property <bool> pulse: false;
     in property <string> app-version;
     in property <string> build-date;
@@ -239,6 +296,13 @@ export component App inherits Window {
     }
     changed motion-enabled => { GlassTheme.motion = root.motion-enabled; }
     changed glass-enabled => { GlassTheme.effects = root.glass-enabled; }
+    changed immersive => { root.fullscreen-controls-hidden = false; }
+    changed fullscreen-reveal-hovered => {
+        if root.fullscreen-reveal-hovered { root.fullscreen-controls-hidden = false; }
+    }
+    changed fullscreen-hide-pending => {
+        if !root.fullscreen-hide-pending { root.fullscreen-hint-started-at = 0ms; }
+    }
     changed canvas-width => { root.canvas-resized(); }
     changed canvas-height => { root.canvas-resized(); }
     changed encoding-index => { root.quality-changed(); }
@@ -258,6 +322,16 @@ export component App inherits Window {
     property <color> ink: GlassTheme.ink;
     property <color> accent: GlassTheme.accent;
     property <color> selection: root.dark-theme ? #0a84ff1f : #007aff0c;
+    Timer {
+        interval: 1500ms;
+        running: root.fullscreen-hide-pending && root.fullscreen-hint-started-at == 0ms;
+        triggered => { root.fullscreen-hint-started-at = animation-tick(); }
+    }
+    Timer {
+        interval: 3s;
+        running: root.fullscreen-hide-pending;
+        triggered => { root.fullscreen-controls-hidden = true; }
+    }
     FocusScope {
         enabled: !root.modal-open;
     VerticalLayout {
@@ -553,7 +627,7 @@ export component App inherits Window {
                         width: root.remote-cursor-width * root.remote-cursor-zoom * 1px;
                         height: root.remote-cursor-height * root.remote-cursor-zoom * 1px;
                     }
-                    if root.immersive : Rectangle {
+                    if root.fullscreen-controls-visible : Rectangle {
                         x: 12px; y: 12px; width: 310px; height: 40px;
                         border-radius: 10px; background: #1c1c1ee8;
                         HorizontalLayout {
@@ -563,10 +637,17 @@ export component App inherits Window {
                             if root.show-fps : Text { text: root.fps-text; color: #ffffff; font-size: 12px; vertical-alignment: center; }
                         }
                     }
-                    if root.immersive : Button {
+                    exit-fullscreen := Button {
+                        visible: root.fullscreen-controls-visible;
+                        enabled: root.fullscreen-controls-visible;
                         x: parent.width - self.width - 12px; y: 12px;
                         width: 156px; height: 32px; text: "Exit full screen";
                         clicked => { root.fullscreen-requested(); }
+                    }
+                    if root.fullscreen-hide-pending && root.fullscreen-hint-started-at > 0ms : FullscreenRevealHint {
+                        x: (parent.width - self.width) / 2; y: 0px;
+                        started-at: root.fullscreen-hint-started-at;
+                        motion: root.motion-enabled;
                     }
                 }
                 if !root.immersive : Text {

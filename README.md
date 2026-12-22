@@ -75,6 +75,14 @@ If necessary, use your macOS short username.
 Use a VPN for internet access. **Never expose port 5900 publicly.** Standard
 Mac VNC screen and input traffic is not encrypted, even with Mac account login.
 
+## Full screen
+
+The **Exit full screen** button and bandwidth/FPS display hide after three
+seconds away from the exit button and the reveal area. Just before they hide,
+water-drop ripples spread from the top center of the screen, below the camera.
+Hover there to bring the controls back. The ripples hold still when Windows
+animations are off, and neither they nor the reveal area block clicks to the Mac.
+
 ## Scrolling
 
 Each mouse-wheel notch follows **Lines to scroll at a time** in Windows

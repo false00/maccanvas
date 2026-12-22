@@ -15,7 +15,10 @@ use serde_json::json;
 use slint::{
     ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
     language::{PointerEventButton, PointerEventKind},
-    winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent},
+    winit_030::{
+        EventResult, WinitWindowAccessor,
+        winit::{dpi::PhysicalPosition, event::WindowEvent},
+    },
 };
 use uuid::Uuid;
 
@@ -314,6 +317,12 @@ fn preferences(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     state.settings.sidebar_open = app.get_sidebar_open();
     state.settings.show_fps = app.get_show_fps();
     state.persist()
+}
+
+fn over_fullscreen_reveal_area(window: &slint::Window, position: PhysicalPosition<f64>) -> bool {
+    let scale = f64::from(window.scale_factor());
+    let center = f64::from(window.size().width) / 2.0;
+    (0.0..24.0 * scale).contains(&position.y) && (position.x - center).abs() <= 100.0 * scale
 }
 
 fn refresh_layout(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
@@ -1890,8 +1899,12 @@ pub fn run(
     app.on_fullscreen_requested(move || {
         if let Some(app) = weak.upgrade() {
             let fullscreen = !app.window().is_fullscreen();
+            app.set_fullscreen_reveal_hovered(false);
             app.set_immersive(fullscreen);
             app.window().set_fullscreen(fullscreen);
+            if app.get_connected() {
+                app.invoke_focus_canvas();
+            }
         }
     });
     let weak = app.as_weak();
@@ -1905,12 +1918,23 @@ pub fn run(
     });
     let weak = app.as_weak();
     let drop_state = state.clone();
-    app.window().on_winit_window_event(move |_, event| {
-        if let WindowEvent::DroppedFile(path) = event
-            && let Some(app) = weak.upgrade()
-            && let Err(error) = drop_windows_file(&app, &drop_state.borrow(), path)
-        {
-            notify(&app, error);
+    app.window().on_winit_window_event(move |window, event| {
+        let Some(app) = weak.upgrade() else {
+            return EventResult::Propagate;
+        };
+        match event {
+            WindowEvent::CursorMoved { position, .. } if app.get_immersive() => {
+                app.set_fullscreen_reveal_hovered(over_fullscreen_reveal_area(window, *position));
+            }
+            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) if app.get_immersive() => {
+                app.set_fullscreen_reveal_hovered(false);
+            }
+            WindowEvent::DroppedFile(path) => {
+                if let Err(error) = drop_windows_file(&app, &drop_state.borrow(), path) {
+                    notify(&app, error);
+                }
+            }
+            _ => {}
         }
         EventResult::Propagate
     });
@@ -2414,6 +2438,166 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_ripple_and_controls_hide_without_blocking_remote_input() {
+        use slint::{
+            LogicalPosition, PhysicalSize, Rgb8Pixel,
+            platform::{
+                Platform, PointerEventButton, WindowAdapter, WindowEvent,
+                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+                update_timers_and_animations,
+            },
+        };
+        use std::cell::Cell;
+
+        struct Headless(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>);
+
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+
+            fn duration_since_start(&self) -> Duration {
+                self.1.get()
+            }
+        }
+
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(Headless(window.clone(), clock.clone()))).unwrap();
+        let app = App::new().unwrap();
+        app.show().unwrap();
+        let scale = 1.25;
+        window.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        window.set_size(PhysicalSize::new(1280, 720));
+        app.set_motion_enabled(false);
+        app.set_connected(true);
+        app.set_draw_width(1280.0 / scale);
+        app.set_draw_height(720.0 / scale);
+        let video = Rgb8Pixel::new(50, 100, 150);
+        let mut frame = SharedPixelBuffer::new(2, 2);
+        frame.make_mut_slice().fill(video);
+        app.set_frame_image(slint::Image::from_rgb8(frame));
+
+        let remote_presses = Rc::new(Cell::new(0));
+        let presses = remote_presses.clone();
+        app.on_pointer_event(move |_, _, event| {
+            if event.kind == PointerEventKind::Down {
+                presses.set(presses.get() + 1);
+            }
+        });
+        let exit_requests = Rc::new(Cell::new(0));
+        let requests = exit_requests.clone();
+        app.on_fullscreen_requested(move || requests.set(requests.get() + 1));
+
+        // The top pixel row from the center outward, where the ripple meets the camera edge.
+        let overlays = |controls| {
+            update_timers_and_animations();
+            let mut pixels = vec![Rgb8Pixel::default(); 1280 * 720];
+            window.request_redraw();
+            assert!(window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, 1280);
+            }));
+            assert_eq!(
+                pixels[40 * 1280 + 25] != video,
+                controls,
+                "fullscreen stats"
+            );
+            assert_eq!(
+                pixels[40 * 1280 + 1250] != video,
+                controls,
+                "fullscreen exit"
+            );
+            pixels[2 * 1280 + 640..2 * 1280 + 800].to_vec()
+        };
+        let reach = |row: &[Rgb8Pixel]| {
+            row.iter()
+                .rposition(|pixel| *pixel != video)
+                .map_or(0, |last| last + 1)
+        };
+        let advance = |millis| clock.set(clock.get() + Duration::from_millis(millis));
+        let move_to = |position: LogicalPosition| {
+            let physical = position.to_physical(scale);
+            app.set_fullscreen_reveal_hovered(over_fullscreen_reveal_area(
+                app.window(),
+                PhysicalPosition::new(f64::from(physical.x), f64::from(physical.y)),
+            ));
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+        };
+        let click = |position| {
+            let button = PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+
+        app.set_immersive(true);
+        assert_eq!(reach(&overlays(true)), 0);
+        advance(1499);
+        assert_eq!(reach(&overlays(true)), 0);
+        advance(1);
+        let still = overlays(true);
+        assert!(reach(&still) > 40, "reduced motion shows a still ripple");
+        let ripple = LogicalPosition::new(512.0, 30.0);
+        move_to(ripple);
+        click(ripple);
+        assert_eq!((remote_presses.get(), exit_requests.get()), (1, 0));
+        advance(1499);
+        assert_eq!(
+            overlays(true),
+            still,
+            "reduced motion keeps the ripple still"
+        );
+        advance(1);
+        assert_eq!(reach(&overlays(false)), 0);
+
+        let exit = LogicalPosition::new(970.0, 30.0);
+        move_to(exit);
+        overlays(false);
+        click(exit);
+        assert_eq!((remote_presses.get(), exit_requests.get()), (2, 0));
+        move_to(LogicalPosition::new(613.0, 20.0));
+        overlays(false);
+        move_to(LogicalPosition::new(512.0, 25.0));
+        overlays(false);
+
+        let reveal = LogicalPosition::new(608.0, 20.0);
+        move_to(reveal);
+        overlays(true);
+        click(reveal);
+        assert_eq!((remote_presses.get(), exit_requests.get()), (3, 0));
+        advance(3000);
+        assert_eq!(reach(&overlays(true)), 0, "no ripple while revealed");
+        move_to(exit);
+        overlays(true);
+        advance(3000);
+        assert_eq!(reach(&overlays(true)), 0, "no ripple while on exit");
+        move_to(LogicalPosition::new(512.0, 300.0));
+        app.set_motion_enabled(true);
+        overlays(true);
+        advance(1500);
+        let splash = reach(&overlays(true));
+        advance(400);
+        let spreading = reach(&overlays(true));
+        advance(500);
+        let wide = reach(&overlays(true));
+        assert!(
+            0 < splash && splash < spreading && spreading < wide,
+            "ripple should spread outward: {splash}, {spreading}, {wide}"
+        );
+        advance(600);
+        assert_eq!(reach(&overlays(false)), 0);
+
+        move_to(reveal);
+        overlays(true);
+        move_to(exit);
+        click(exit);
+        assert_eq!((remote_presses.get(), exit_requests.get()), (3, 1));
+    }
 
     #[test]
     fn named_modifiers_never_become_shortcut_letters() {
