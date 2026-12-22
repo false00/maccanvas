@@ -306,6 +306,12 @@ impl Watcher {
         self.sent = Some(sequence);
     }
 
+    /// Whether something other than MacCanvas changed the Windows clipboard since `since`.
+    pub fn replaced_since(&self, since: u32) -> bool {
+        let current = sequence();
+        current != since && self.remote != Some(current)
+    }
+
     pub fn receive(&mut self, owner: isize, text: &str) -> Result<()> {
         write(owner, text)?;
         let sequence = sequence();
