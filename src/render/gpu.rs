@@ -247,6 +247,15 @@ pub struct Choices {
     pub decoder_override: Option<String>,
 }
 
+fn choice_name(names: &[(u64, String)], selected: Result<u64>) -> Result<String> {
+    let selected = selected?;
+    names
+        .iter()
+        .find(|(luid, _)| *luid == selected)
+        .map(|(_, name)| name.clone())
+        .ok_or_else(|| Error::Display("The chosen GPU is no longer available".into()))
+}
+
 pub fn choices() -> Result<Choices> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
         .map_err(|error| Error::Display(format!("Cannot list this PC's GPUs: {error}")))?;
@@ -266,20 +275,26 @@ pub fn choices() -> Result<Choices> {
             ));
         }
     }
-    let name = |found: Result<u64>| {
-        let found = found.ok()?;
-        names
-            .iter()
-            .find(|(luid, _)| *luid == found)
-            .map(|(_, name)| name.clone())
-    };
+    let decoder_override = std::env::var("MACCANVAS_VIDEO_DECODER")
+        .ok()
+        .filter(|value| value != "auto");
+    if names.is_empty() {
+        return Ok(Choices {
+            decoder_override,
+            ..Choices::default()
+        });
+    }
     Ok(Choices {
-        windows: name(windows_adapter_luid()),
-        integrated: name(ranked_adapter_luid(DXGI_GPU_PREFERENCE_MINIMUM_POWER)),
-        dedicated: name(ranked_adapter_luid(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)),
-        decoder_override: std::env::var("MACCANVAS_VIDEO_DECODER")
-            .ok()
-            .filter(|value| value != "auto"),
+        windows: Some(choice_name(&names, windows_adapter_luid())?),
+        integrated: Some(choice_name(
+            &names,
+            ranked_adapter_luid(DXGI_GPU_PREFERENCE_MINIMUM_POWER),
+        )?),
+        dedicated: Some(choice_name(
+            &names,
+            ranked_adapter_luid(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE),
+        )?),
+        decoder_override,
     })
 }
 
@@ -488,6 +503,19 @@ fn assert_padded_edges(rgba: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gpu_choice_names_report_probe_failures_and_stale_adapters() {
+        let names = vec![(10, "Integrated GPU".into()), (20, "Dedicated GPU".into())];
+        assert_eq!(super::choice_name(&names, Ok(20)).unwrap(), "Dedicated GPU");
+        let failed = super::choice_name(
+            &names,
+            Err(crate::error::Error::Display("GPU probe failed".into())),
+        )
+        .unwrap_err();
+        assert!(failed.to_string().contains("GPU probe failed"));
+        assert!(super::choice_name(&names, Ok(99)).is_err());
+    }
+
     fn adapter(index: u32, vendor_id: u32, capable: bool) -> super::Adapter {
         super::Adapter {
             index,

@@ -563,10 +563,9 @@ fn gpu_choice_text(choices: &maccanvas::render::gpu::Choices) -> (Vec<SharedStri
     };
     let note = if let Some(decoder) = &choices.decoder_override {
         format!("MACCANVAS_VIDEO_DECODER={decoder} is set and overrides this choice.")
-    } else if single {
+    } else if single && let (Some(windows), Some(gpu)) = (&choices.windows, &choices.integrated) {
         format!(
-            "This PC has one GPU, {}, so every choice uses it.",
-            choices.integrated.as_deref().unwrap_or_default()
+            "Power-saving and high-performance choices both use {gpu}. Windows currently chooses {windows} for Automatic."
         )
     } else if let Some(windows) = &choices.windows {
         format!(
@@ -578,13 +577,36 @@ fn gpu_choice_text(choices: &maccanvas::render::gpu::Choices) -> (Vec<SharedStri
     (options.into_iter().map(SharedString::from).collect(), note)
 }
 
+fn log_gpu_choices(scope: &Scope, choices: &Result<maccanvas::render::gpu::Choices>) -> Result<()> {
+    match choices {
+        Ok(choices) => scope.event(
+            "application.gpu.choices",
+            Level::Info,
+            json!({
+                "gpu.windows.adapter.name":choices.windows,
+                "gpu.integrated.adapter.name":choices.integrated,
+                "gpu.dedicated.adapter.name":choices.dedicated,
+                "gpu.decoder.override":choices.decoder_override.is_some(),
+            }),
+        ),
+        Err(error) => scope.event(
+            "application.gpu.choices.failed",
+            Level::Warn,
+            maccanvas::audit::error_attributes(error),
+        ),
+    }
+}
+
 /// Lists the GPUs off the UI thread, since Windows may take a moment to answer.
-fn refresh_gpu_choices(app: &App) {
+fn refresh_gpu_choices(app: &App, scope: Scope) {
     let weak = app.as_weak();
+    let worker_scope = scope.clone();
     let spawned = std::thread::Builder::new()
         .name("maccanvas-gpu-choices".into())
         .spawn(move || {
             let choices = maccanvas::render::gpu::choices();
+            let recorded = log_gpu_choices(&worker_scope, &choices);
+            let choices = recorded.and(choices);
             let _ = weak.upgrade_in_event_loop(move |app| {
                 let (options, note) = match &choices {
                     Ok(choices) => gpu_choice_text(choices),
@@ -599,6 +621,9 @@ fn refresh_gpu_choices(app: &App) {
         });
     if let Err(error) = spawned {
         app.set_decoder_gpu_note(format!("Could not list this PC's GPUs. {error}").into());
+        if let Err(error) = log_gpu_choices(&scope, &Err(error.into())) {
+            notify(app, error);
+        }
     }
 }
 
@@ -1567,20 +1592,34 @@ pub fn run(
     let mut backend = slint::BackendSelector::new()
         .backend_name("winit".into())
         .with_winit_window_attributes_hook(|attributes| attributes.with_transparent(false));
-    let legacy_renderer = std::env::var("SLINT_BACKEND").is_ok_and(|backend| {
-        matches!(
-            backend.to_lowercase().as_str(),
-            "winit-software" | "winit-femtovg"
-        )
+    let renderer_override = std::env::var("SLINT_BACKEND").ok().and_then(|backend| {
+        match backend.to_lowercase().as_str() {
+            "winit-software" => Some("software"),
+            "winit-femtovg" => Some("opengl"),
+            _ => None,
+        }
     });
-    if !legacy_renderer {
+    let requested_renderer = renderer_override.unwrap_or("direct3d12");
+    audit.critical(
+        "application.renderer.requested",
+        Level::Info,
+        json!({
+            "media.renderer":requested_renderer,
+            "media.renderer.override":renderer_override.is_some(),
+        }),
+    )?;
+    if renderer_override.is_none() {
         let mut graphics = slint::wgpu_30::WGPUSettings::default();
         graphics.backends = slint::wgpu_30::wgpu::Backends::DX12;
         backend = backend.require_wgpu_30(slint::wgpu_30::WGPUConfiguration::Automatic(graphics));
     }
-    backend
-        .select()
-        .map_err(|error| Error::Display(error.to_string()))?;
+    if let Err(error) = backend.select() {
+        let error = Error::Display(error.to_string());
+        let mut attributes = maccanvas::audit::error_attributes(&error);
+        attributes["media.renderer"] = json!(requested_renderer);
+        audit.critical("application.renderer.failed", Level::Error, attributes)?;
+        return Err(error);
+    }
     let app = App::new().map_err(|error| Error::Display(error.to_string()))?;
     app.set_dark_theme(match preview_theme {
         Some(dark) => dark,
@@ -1684,6 +1723,8 @@ pub fn run(
         pointer_clip: None,
     }));
     let render_state = state.clone();
+    let render_audit = state.borrow().audit.clone();
+    let notification_audit = render_audit.clone();
     let render_app = app.as_weak();
     let mut shared_gpu: Option<maccanvas::render::gpu::interop::Interop> = None;
     let readback_requested = !maccanvas::render::gpu::direct_sharing_enabled();
@@ -1693,8 +1734,18 @@ pub fn run(
         None;
     let mut presented = None;
     let mut render_generation = 0;
-    let _ = app.window().set_rendering_notifier(move |phase, api| {
-        let Some(app) = render_app.upgrade() else { return };
+    let rendering_notifier = app.window().set_rendering_notifier(move |phase, api| {
+        let app = render_app.upgrade();
+        if matches!(phase, slint::RenderingState::RenderingTeardown)
+            && let Err(error) = render_audit.event("application.renderer.stopped", Level::Info, json!({}))
+        {
+            if let Some(app) = &app {
+                notify(app, error);
+            } else {
+                eprintln!("MacCanvas renderer shutdown logging failed: {error}");
+            }
+        }
+        let Some(app) = app else { return };
         match phase {
             slint::RenderingState::RenderingSetup => {
                 render_state.borrow_mut().gpu_renderer = matches!(api,
@@ -1704,8 +1755,10 @@ pub fn run(
                     slint::GraphicsAPI::NativeOpenGL { .. } => "opengl",
                     _ => "software",
                 };
-                let _ = render_state.borrow().audit.event("application.renderer.selected", Level::Info,
-                    json!({"media.renderer":renderer}));
+                if let Err(error) = render_audit.event("application.renderer.selected", Level::Info,
+                    json!({"media.renderer":renderer})) {
+                    notify(&app, error);
+                }
             }
             slint::RenderingState::BeforeRendering => {
                 let layout = (app.get_canvas_width(), app.get_canvas_height(), app.window().scale_factor());
@@ -1734,8 +1787,10 @@ pub fn run(
                             Ok(interop) => shared_gpu = Some(interop),
                             Err(error) => {
                                 sharing_failed = true;
-                                let _ = render_state.borrow().audit.event("media.hevc.presentation.fallback", Level::Info,
-                                    json!({"media.presentation":"gpu_readback","error.message":error.to_string()}));
+                                if let Err(error) = render_audit.event("media.hevc.presentation.fallback", Level::Info,
+                                    json!({"media.presentation":"gpu_readback","error.message":error.to_string()})) {
+                                    notify(&app, error);
+                                }
                             }
                         }
                     }
@@ -1745,16 +1800,20 @@ pub fn run(
                             Err(error) => {
                                 interop.finish();
                                 sharing_failed = true;
-                                let _ = render_state.borrow().audit.event("media.hevc.presentation.fallback", Level::Info,
-                                    json!({"media.presentation":"gpu_readback","error.message":error.to_string()}));
+                                if let Err(error) = render_audit.event("media.hevc.presentation.fallback", Level::Info,
+                                    json!({"media.presentation":"gpu_readback","error.message":error.to_string()})) {
+                                    notify(&app, error);
+                                }
                                 None
                             }
                         }
                     } else { None };
                     if let Some(image) = direct {
                         if !sharing_reported {
-                            let _ = render_state.borrow().audit.event("media.hevc.presentation.selected", Level::Info,
-                                json!({"media.presentation":"d3d11_opengl_shared","media.cpu.readback":false}));
+                            if let Err(error) = render_audit.event("media.hevc.presentation.selected", Level::Info,
+                                json!({"media.presentation":"d3d11_opengl_shared","media.cpu.readback":false})) {
+                                notify(&app, error);
+                            }
                             sharing_reported = true;
                         }
                         fallback_image = None;
@@ -1774,8 +1833,10 @@ pub fn run(
                         }
                         if let Some((_, image)) = &fallback_image {
                             if !sharing_reported {
-                                let _ = render_state.borrow().audit.event("media.hevc.presentation.selected", Level::Info,
-                                    json!({"media.presentation":"gpu_readback","media.cpu.readback":true}));
+                                if let Err(error) = render_audit.event("media.hevc.presentation.selected", Level::Info,
+                                    json!({"media.presentation":"gpu_readback","media.cpu.readback":true})) {
+                                    notify(&app, error);
+                                }
                                 sharing_reported = true;
                             }
                             app.set_frame_image(image.clone());
@@ -1805,6 +1866,23 @@ pub fn run(
             _ => (),
         }
     });
+    if let Err(error) = rendering_notifier {
+        if matches!(error, slint::SetRenderingNotifierError::Unsupported)
+            && renderer_override == Some("software")
+        {
+            notification_audit.event(
+                "application.renderer.selected",
+                Level::Info,
+                json!({"media.renderer":"software"}),
+            )?;
+        } else {
+            let error = Error::Display(error.to_string());
+            let mut attributes = maccanvas::audit::error_attributes(&error);
+            attributes["media.renderer"] = json!(requested_renderer);
+            notification_audit.critical("application.renderer.failed", Level::Error, attributes)?;
+            return Err(error);
+        }
+    }
     model(&app, &state.borrow());
     let frame_state = state.clone();
     let frame_app = app.as_weak();
@@ -2100,9 +2178,10 @@ pub fn run(
         }
     });
     let weak = app.as_weak();
+    let gpu_choices_scope = state.borrow().audit.clone();
     app.on_quality_opened(move || {
         if let Some(app) = weak.upgrade() {
-            refresh_gpu_choices(&app);
+            refresh_gpu_choices(&app, gpu_choices_scope.clone());
         }
     });
     let weak = app.as_weak();
@@ -2738,8 +2817,8 @@ pub fn run(
                     let adapter = counters
                         .decoder_adapter
                         .lock()
-                        .map(|name| name.clone())
-                        .unwrap_or_default();
+                        .map_err(|_| Error::Display("Decoder adapter information is unavailable".into()))?
+                        .clone();
                     if let Some((summary, details)) = describe_stream(
                         counters.encoding.load(Ordering::Relaxed),
                         counters.decoder.load(Ordering::Relaxed),
@@ -2792,7 +2871,13 @@ pub fn run(
     if let Err(error) = release_pointer_clip(&mut state.borrow_mut().pointer_clip) {
         eprintln!("MacCanvas pointer release failed: {error}");
     }
-    ran.map_err(|error| Error::Display(error.to_string()))?;
+    if let Err(error) = ran {
+        let error = Error::Display(error.to_string());
+        let mut attributes = maccanvas::audit::error_attributes(&error);
+        attributes["media.renderer"] = json!(requested_renderer);
+        notification_audit.critical("application.window.failed", Level::Error, attributes)?;
+        return Err(error);
+    }
     let save_pending = state.borrow_mut().settings_persist_at.take().is_some();
     if save_pending {
         state.borrow().persist()?;
@@ -2811,6 +2896,53 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_probe_logging_records_outcomes_without_environment_values_or_error_payloads() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut guard = maccanvas::audit::Audit::start(directory.path().join("audit")).unwrap();
+        let scope = guard.audit().scope(json!({}));
+        let choices = Ok(maccanvas::render::gpu::Choices {
+            windows: Some("Windows GPU".into()),
+            integrated: Some("Integrated GPU".into()),
+            dedicated: Some("Dedicated GPU".into()),
+            decoder_override: Some("PRIVATE_OVERRIDE_VALUE".into()),
+        });
+        log_gpu_choices(&scope, &choices).unwrap();
+        log_gpu_choices(&scope, &Err(Error::Display("PRIVATE_ERROR_PAYLOAD".into()))).unwrap();
+        guard.shutdown().unwrap();
+
+        let text = std::fs::read_to_string(guard.audit().path()).unwrap();
+        assert!(!text.contains("PRIVATE_OVERRIDE_VALUE"));
+        assert!(!text.contains("PRIVATE_ERROR_PAYLOAD"));
+        let records = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| {
+                record["event_name"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("application.gpu.choices")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0]["attributes"]["gpu.windows.adapter.name"],
+            "Windows GPU"
+        );
+        assert_eq!(
+            records[0]["attributes"]["gpu.integrated.adapter.name"],
+            "Integrated GPU"
+        );
+        assert_eq!(
+            records[0]["attributes"]["gpu.dedicated.adapter.name"],
+            "Dedicated GPU"
+        );
+        assert_eq!(records[0]["attributes"]["gpu.decoder.override"], true);
+        assert_eq!(records[1]["event_name"], "application.gpu.choices.failed");
+        assert_eq!(records[1]["severity_text"], "WARN");
+        assert_eq!(records[1]["attributes"]["error.type"], "display");
+    }
 
     #[test]
     fn wrapped_shortcut_hint_keeps_a_clear_gap_before_the_pointer_option_at_windows_scaling() {
@@ -3410,7 +3542,7 @@ mod tests {
         assert_eq!(options[1], "Integrated GPU (power saving)");
         assert_eq!(
             note,
-            "This PC has one GPU, Intel(R) UHD Graphics, so every choice uses it."
+            "Power-saving and high-performance choices both use Intel(R) UHD Graphics. Windows currently chooses Intel(R) UHD Graphics for Automatic."
         );
         let overridden = Choices {
             decoder_override: Some("nvdec".into()),

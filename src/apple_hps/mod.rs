@@ -353,17 +353,20 @@ impl Client {
         let heartbeat = SrtpSender::new(&offers.audio_send, offers.audio_ssrc);
         let decoder = native_hevc::Decoder::new().map_err(failed)?;
         let mut hardware = None;
-        if prefer_hardware && crate::render::gpu::hardware_enabled()? {
+        let hardware_enabled = prefer_hardware && crate::render::gpu::hardware_enabled()?;
+        if hardware_enabled {
             match crate::render::gpu::candidates(settings.decoder_gpu) {
                 Ok(candidates) => {
+                    scope.event("media.hevc.hardware.probed", Level::Info,
+                        json!({"gpu.choice":settings.decoder_gpu,"gpu.candidate.count":candidates.len()}))?;
                     for candidate in candidates {
                         match crate::render::gpu::Decoder::new(&candidate, canvas) {
                             Ok(selected) => {
                                 scope.event("media.hevc.hardware.selected", Level::Info,
                                     json!({"media.decoder":candidate.backend.name(),"gpu.adapter.name":candidate.name,"gpu.choice":settings.decoder_gpu}))?;
-                                if let Ok(mut adapter) = counters.decoder_adapter.lock() {
-                                    adapter.clone_from(&candidate.name);
-                                }
+                                counters.decoder_adapter.lock()
+                                    .map_err(|_| crate::error::Error::Display("Decoder adapter information is unavailable".into()))?
+                                    .clone_from(&candidate.name);
                                 hardware = Some(selected);
                                 break;
                             }
@@ -378,6 +381,10 @@ impl Client {
                     json!({"error.message":error.to_string()}),
                 )?,
             }
+        }
+        if hardware.is_none() {
+            scope.event("media.hevc.software.selected", Level::Info,
+                json!({"media.decoder":"libde265","gpu.choice":settings.decoder_gpu,"media.hardware.enabled":hardware_enabled}))?;
         }
         let now = Instant::now();
         let mut client = Self {

@@ -815,6 +815,13 @@ fn encrypted_apple_peer(
     server.join().unwrap();
     audit.shutdown().unwrap();
     let log = std::fs::read_to_string(audit.audit().path()).unwrap();
+    let software = log
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|record| record["event_name"] == "media.hevc.software.selected")
+        .expect("a software-only session must record its selected decoder");
+    assert_eq!(software["attributes"]["media.decoder"], "libde265");
+    assert_eq!(software["attributes"]["media.hardware.enabled"], false);
     let retry_records = log
         .lines()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
