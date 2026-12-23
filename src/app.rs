@@ -190,6 +190,17 @@ fn notify(app: &App, error: impl std::fmt::Display) {
 }
 
 fn model(app: &App, state: &State) {
+    let last = state
+        .settings
+        .last_profile_index()
+        .and_then(|index| state.settings.profiles.get(index));
+    app.set_last_connection_name(
+        last.map_or_else(SharedString::default, |profile| profile.name.clone().into()),
+    );
+    app.set_last_connection_detail(last.map_or_else(SharedString::default, |profile| {
+        format!("{}:{}", profile.host, profile.port).into()
+    }));
+    app.set_last_connection_saved(last.is_some_and(|profile| profile.has_saved_credentials));
     let indices = filtered_indices(app, state);
     let rows: Vec<_> = state
         .settings
@@ -314,6 +325,22 @@ fn select(app: &App, state: &Rc<RefCell<State>>, index: Option<usize>) -> Result
     app.set_confirm_delete(false);
     app.set_error_text("".into());
     model(app, &state.borrow());
+    Ok(())
+}
+
+fn quick_connect(app: &App, state: &Rc<RefCell<State>>, index: usize) -> Result<()> {
+    select(app, state, Some(index))?;
+    if app.get_has_saved() {
+        app.invoke_connect_requested();
+    } else {
+        app.set_status(
+            format!(
+                "Enter your login for {} in the sidebar.",
+                app.get_machine_name()
+            )
+            .into(),
+        );
+    }
     Ok(())
 }
 
@@ -1662,10 +1689,17 @@ pub fn run(
                     json!({"media.renderer":if matches!(api, slint::GraphicsAPI::NativeOpenGL { .. }) { "opengl" } else { "software" }}));
             }
             slint::RenderingState::BeforeRendering => {
-                let (frame, generation, number, has_frame) = {
+                let layout = (app.get_canvas_width(), app.get_canvas_height(), app.window().scale_factor());
+                let (frame, generation, number, has_frame, previous_layout) = {
                     let state = render_state.borrow();
-                    (state.gpu_frame.clone(), state.generation, state.frame_number, state.source_size.is_some())
+                    (state.gpu_frame.clone(), state.generation, state.frame_number, state.source_size.is_some(), state.layout)
                 };
+                // A native full-screen/DPI resize can request a draw before the next video tick.
+                if has_frame && layout != previous_layout
+                    && let Err(error) = refresh_layout(&app, &render_state)
+                {
+                    notify(&app, error);
+                }
                 if generation != render_generation {
                     shared_gpu = None;
                     fallback_image = None;
@@ -1997,10 +2031,21 @@ pub fn run(
     app.on_quick_connect(move |index| {
         let Some(app) = weak.upgrade() else { return };
         let index = row_index(&app, &quick_state.borrow(), index);
-        match index.and_then(|index| select(&app, &quick_state, Some(index))) {
-            Ok(()) if app.get_has_saved() => app.invoke_connect_requested(),
-            Ok(()) => (),
-            Err(error) => notify(&app, error),
+        if let Err(error) = index.and_then(|index| quick_connect(&app, &quick_state, index)) {
+            notify(&app, error);
+        }
+    });
+    let weak = app.as_weak();
+    let last_state = state.clone();
+    app.on_reconnect_last(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let index = last_state
+            .borrow()
+            .settings
+            .last_profile_index()
+            .ok_or_else(|| Error::Configuration("There is no saved Mac to reconnect to".into()));
+        if let Err(error) = index.and_then(|index| quick_connect(&app, &last_state, index)) {
+            notify(&app, error);
         }
     });
     let weak = app.as_weak();
@@ -2085,6 +2130,9 @@ pub fn run(
             })
             .delete(id)?;
             state.settings.profiles.remove(index);
+            if state.settings.last_connected_profile == Some(id) {
+                state.settings.last_connected_profile = None;
+            }
             state.selected = None;
             state
                 .audit
@@ -2512,18 +2560,8 @@ pub fn run(
                             }
                             state.reconnect_attempt = 0;
                             state.connection_profile = Some(profile.clone());
-                            if let Some(index) = state
-                                .settings
-                                .profiles
-                                .iter()
-                                .position(|old| old.id == profile.id)
-                            {
-                                state.settings.profiles[index] = profile.clone();
-                                state.selected = Some(index);
-                            } else {
-                                state.settings.profiles.push(profile.clone());
-                                state.selected = Some(state.settings.profiles.len() - 1);
-                            }
+                            let index = state.settings.record_connection(profile.clone());
+                            state.selected = Some(index);
                             state.persist()
                         };
                         app.set_connecting(false);
@@ -2746,6 +2784,191 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn home_connects_to_a_known_mac_and_only_offers_new_connection_for_an_empty_history() {
+        use slint::{
+            LogicalPosition, PhysicalSize, Rgb8Pixel,
+            platform::{
+                Platform, PointerEventButton, WindowAdapter, WindowEvent,
+                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+                update_timers_and_animations,
+            },
+        };
+        use std::cell::Cell;
+
+        struct Headless(Rc<MinimalSoftwareWindow>);
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
+        let app = App::new().unwrap();
+        app.show().unwrap();
+        window.set_size(PhysicalSize::new(1280, 720));
+        app.set_motion_enabled(false);
+        let new_requests = Rc::new(Cell::new(0));
+        let count = new_requests.clone();
+        app.on_new_machine(move || count.set(count.get() + 1));
+        let reconnects = Rc::new(Cell::new(0));
+        let count = reconnects.clone();
+        app.on_reconnect_last(move || count.set(count.get() + 1));
+        let draw = || {
+            update_timers_and_animations();
+            let mut pixels = vec![Rgb8Pixel::default(); 1280 * 720];
+            window.request_redraw();
+            assert!(window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, 1280);
+            }));
+        };
+        let click = || {
+            let position = LogicalPosition::new(640.0, 92.0 + app.get_canvas_height() / 2.0 + 80.0);
+            let button = PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+
+        for (name, saved, expected) in [
+            ("", false, (1, 0)),
+            ("Mac mini", false, (1, 1)),
+            ("Mac mini", true, (1, 2)),
+        ] {
+            app.set_sidebar_open(false);
+            app.set_last_connection_name(name.into());
+            app.set_last_connection_detail("mini.local:5900".into());
+            app.set_last_connection_saved(saved);
+            draw();
+            click();
+            assert_eq!(
+                (new_requests.get(), reconnects.get()),
+                expected,
+                "{name}, saved={saved}"
+            );
+        }
+        app.set_connecting(true);
+        draw();
+        click();
+        assert_eq!(
+            (new_requests.get(), reconnects.get()),
+            (1, 2),
+            "no duplicate connection"
+        );
+    }
+
+    #[test]
+    fn fullscreen_keeps_the_picture_and_changes_layout_without_a_sidebar_animation() {
+        use slint::{
+            PhysicalSize, Rgb8Pixel,
+            platform::{
+                Platform, WindowAdapter,
+                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+                update_timers_and_animations,
+            },
+        };
+        use std::cell::Cell;
+
+        struct Headless(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>);
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+
+            fn duration_since_start(&self) -> Duration {
+                self.1.get()
+            }
+        }
+
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(Headless(window.clone(), clock.clone()))).unwrap();
+        let app = App::new().unwrap();
+        app.show().unwrap();
+        window.set_size(PhysicalSize::new(1280, 720));
+        app.set_motion_enabled(true);
+        app.set_connected(true);
+        let video = Rgb8Pixel::new(50, 100, 150);
+        let mut frame = SharedPixelBuffer::new(2, 2);
+        frame.make_mut_slice().fill(video);
+        app.set_frame_image(slint::Image::from_rgb8(frame));
+
+        let weak = app.as_weak();
+        app.on_canvas_resized(move || {
+            if let Some(app) = weak.upgrade() {
+                app.set_draw_width(app.get_canvas_width());
+                app.set_draw_height(app.get_canvas_height());
+            }
+        });
+        let draw = || {
+            update_timers_and_animations();
+            let size = window.size();
+            let mut pixels = vec![Rgb8Pixel::default(); (size.width * size.height) as usize];
+            window.request_redraw();
+            assert!(window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, size.width as usize);
+            }));
+            pixels
+        };
+        draw();
+        let windowed = (app.get_canvas_width(), app.get_canvas_height());
+        app.set_immersive(true);
+        for elapsed in [0, 16, 100, 200] {
+            clock.set(Duration::from_millis(elapsed));
+            let pixels = draw();
+            assert_eq!(
+                (app.get_canvas_width(), app.get_canvas_height()),
+                (1280.0, 720.0),
+                "the first full-screen picture must already fill the window at {elapsed}ms"
+            );
+            for x in [5, 640, 1275] {
+                assert_eq!(pixels[400 * 1280 + x], video, "picture at x={x}");
+            }
+        }
+        window.set_size(PhysicalSize::new(1600, 900));
+        let pixels = draw();
+        assert_eq!(
+            (app.get_canvas_width(), app.get_canvas_height()),
+            (1600.0, 900.0)
+        );
+        for x in [5, 800, 1595] {
+            assert_eq!(pixels[500 * 1600 + x], video, "resized picture at x={x}");
+        }
+        window.set_size(PhysicalSize::new(1280, 720));
+        app.set_immersive(false);
+        draw();
+        assert_eq!((app.get_canvas_width(), app.get_canvas_height()), windowed);
+        assert!(
+            app.get_sidebar_open(),
+            "full screen preserves the sidebar preference"
+        );
+
+        app.set_sidebar_open(false);
+        draw();
+        clock.set(Duration::from_millis(300));
+        draw();
+        assert!(
+            app.get_canvas_width() > windowed.0 && app.get_canvas_width() < 1256.0,
+            "ordinary sidebar toggles still animate"
+        );
+        clock.set(Duration::from_millis(400));
+        draw();
+        assert_eq!(app.get_canvas_width(), 1256.0);
+        app.set_immersive(true);
+        draw();
+        assert_eq!(
+            (app.get_canvas_width(), app.get_canvas_height()),
+            (1280.0, 720.0)
+        );
+        app.set_immersive(false);
+        draw();
+        assert_eq!(app.get_canvas_width(), 1256.0);
+        assert!(!app.get_sidebar_open(), "a closed sidebar stays closed");
+    }
 
     #[test]
     fn fullscreen_ripple_and_controls_hide_without_blocking_remote_input() {

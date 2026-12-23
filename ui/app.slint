@@ -157,11 +157,16 @@ export component App inherits Window {
     in property <bool> motion-enabled: true;
     in property <bool> glass-enabled: true;
     in-out property <bool> sidebar-open: true;
+    private property <length> sidebar-width: root.sidebar-open ? 320px : 0px;
+    animate sidebar-width { duration: root.motion-enabled ? 200ms : 0ms; easing: ease-in-out; }
     in-out property <bool> editor-open: true;
     in-out property <bool> show-fps: true;
     in-out property <string> machine-filter;
     in property <[Machine]> machines;
     in property <int> selected: -1;
+    in property <string> last-connection-name;
+    in property <string> last-connection-detail;
+    in property <bool> last-connection-saved;
     in property <bool> connected: false;
     in property <bool> connecting: false;
     in property <bool> immersive: false;
@@ -291,6 +296,7 @@ export component App inherits Window {
     callback delete-machine();
     callback select-machine(int);
     callback quick-connect(int);
+    callback reconnect-last();
     callback filter-machines();
     callback save-preferences();
     callback scroll-speed-changed();
@@ -470,11 +476,11 @@ export component App inherits Window {
             padding-left: 0px; padding-right: 0px; padding-top: 0px;
             spacing: root.sidebar-open && !root.immersive ? 14px : 0px;
             sidebar := Rectangle {
-                width: root.sidebar-open && !root.immersive ? 320px : 0px;
+                // Full-screen changes are immediate; only the sidebar preference animates.
+                width: root.immersive ? 0px : root.sidebar-width;
                 border-radius: 20px;
                 clip: true;
                 background: transparent;
-                animate width { duration: root.motion-enabled ? 200ms : 0ms; easing: ease-in-out; }
                 GlassPanel {
                     width: 320px;
                     height: parent.height;
@@ -716,13 +722,22 @@ export component App inherits Window {
                             height: 92px; background: transparent;
                             Image { source: @image-url("../assets/logo.svg"); width: 92px; height: 92px; x: (parent.width - self.width) / 2; }
                         }
-                        Text { text: root.connecting ? "A moment closer." : "Your Mac, beautifully in view."; color: root.ink; font-size: 27px; font-weight: 600; horizontal-alignment: center; wrap: word-wrap; }
-                        Text { text: root.connecting ? "Verify with Windows Hello if prompted." : "Choose a saved Mac or add a new connection."; color: root.muted; horizontal-alignment: center; wrap: word-wrap; }
+                        Text { text: root.connecting ? "A moment closer." : (root.last-connection-name != "" ? "Reconnect to " + root.last-connection-name : "Your Mac, beautifully in view."); color: root.ink; font-size: 27px; font-weight: 600; horizontal-alignment: center; wrap: word-wrap; }
+                        Text { text: root.connecting ? "Verify with Windows Hello if prompted." : (root.last-connection-name != "" ? root.last-connection-detail : "Add your first Mac to get started."); color: root.muted; horizontal-alignment: center; wrap: word-wrap; }
                         HorizontalLayout {
                             alignment: center;
-                            Button { width: 200px; text: "New connection"; primary: true; enabled: !root.connecting; clicked => { root.new-machine(); root.sidebar-open = true; } }
+                            Button {
+                                width: 200px;
+                                text: root.last-connection-name == "" ? "New connection" : (root.last-connection-saved ? "Reconnect" : "Sign in to connect");
+                                accessible-label: root.last-connection-name == "" ? "New connection" : "Reconnect to " + root.last-connection-name;
+                                primary: true; enabled: !root.connecting && !root.update-installing && root.audit-error == "";
+                                clicked => {
+                                    if root.last-connection-name != "" { root.reconnect-last(); }
+                                    else { root.new-machine(); root.sidebar-open = true; }
+                                }
+                            }
                         }
-                        Text { text: "Sharp scaling. A familiar cursor. Your whole desktop."; color: root.muted; font-size: 12px; horizontal-alignment: center; wrap: word-wrap; }
+                        Text { text: root.last-connection-name == "" ? "Sharp scaling. A familiar cursor. Your whole desktop." : (root.last-connection-saved ? "Your saved login requires Windows Hello to reconnect." : "Enter your login in the sidebar to reconnect."); color: root.muted; font-size: 12px; horizontal-alignment: center; wrap: word-wrap; }
                     }
                     if root.connected : Image {
                         x: root.draw-left * 1px; y: root.draw-top * 1px;

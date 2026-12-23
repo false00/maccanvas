@@ -57,10 +57,19 @@ or bypass Windows application-control policies.
 
 1. On the Mac, enable **System Settings → General → Sharing → Screen Sharing**
    and allow your macOS account.
-2. Select **New connection**. Enter the Mac's name, IP/VPN address, and port `5900`.
+2. Select **New connection** on your first launch, or **New** in the **Your Macs**
+   sidebar. Enter the Mac's name, IP/VPN address, and port `5900`.
 3. Choose **Mac account** and enter its username/password. Select **Connect to Mac**.
 4. To reconnect with Hello, enable **Save login in Credential Manager**.
    Credentials are saved only after a successful login.
+
+The home screen remembers the last Mac you successfully connected to, even
+after restarting MacCanvas. **Reconnect** uses its saved login with fresh
+Windows Hello approval. Without a saved login, **Sign in to connect** opens that
+Mac's details in the sidebar so you can enter your login. Existing settings
+without connection history use the most recently added saved Mac. **New
+connection** appears here only when no Macs are saved; you can always add
+another Mac from the sidebar.
 
 A cold connection retries transient network/startup failures up to three times,
 after 1, 2, and 4 seconds. Startup retries reuse the credentials from the same
@@ -76,6 +85,10 @@ Use a VPN for internet access. **Never expose port 5900 publicly.** Standard
 Mac VNC screen and input traffic is not encrypted, even with Mac account login.
 
 ## Full screen
+
+Entering and leaving full screen changes the layout immediately, preserving
+the picture instead of animating the sidebar across it. Ordinary sidebar
+toggles still animate.
 
 The **Exit full screen** button and bandwidth/FPS display hide after three
 seconds away from the exit button and the reveal area. Just before they hide,
