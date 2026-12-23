@@ -614,42 +614,45 @@ export component App inherits Window {
                             }
                             Rectangle { height: 1px; background: root.outline; }
                             Caption { text: "KEYBOARD & MOUSE"; color: root.muted; }
-                            CheckBox { text: "Ctrl shortcuts act as Command"; checked <=> root.ctrl-as-command; toggled => { root.save-preferences(); } }
-                            // Only applies while Ctrl acts as Command, so it sits beneath that option.
-                            HorizontalLayout {
-                                padding-left: 27px;
-                                VerticalLayout {
-                                    spacing: 6px;
-                                    HorizontalLayout {
+                            VerticalLayout {
+                                spacing: 6px;
+                                CheckBox { text: "Ctrl shortcuts act as Command"; checked <=> root.ctrl-as-command; toggled => { root.save-preferences(); } }
+                                // Only applies while Ctrl acts as Command, so it sits beneath that option.
+                                HorizontalLayout {
+                                    padding-left: 27px;
+                                    VerticalLayout {
                                         spacing: 2px;
-                                        CheckBox {
-                                            text: "Keep Windows word shortcuts";
-                                            checked <=> root.word-editing; enabled: root.ctrl-as-command;
-                                            toggled => { root.save-preferences(); }
+                                        HorizontalLayout {
+                                            spacing: 2px;
+                                            CheckBox {
+                                                text: "Keep Windows word shortcuts";
+                                                checked <=> root.word-editing; enabled: root.ctrl-as-command;
+                                                toggled => { root.save-preferences(); }
+                                            }
+                                            Button {
+                                                icon: @image-url("../assets/info.svg"); quiet: true;
+                                                accessible-label: root.word-help-open ? "Hide word shortcut help" : "What are word shortcuts?";
+                                                clicked => { root.word-help-open = !root.word-help-open; }
+                                                Tooltip { text: @markdown("What are word shortcuts?"); }
+                                            }
                                         }
-                                        Button {
-                                            icon: @image-url("../assets/info.svg"); quiet: true;
-                                            accessible-label: root.word-help-open ? "Hide word shortcut help" : "What are word shortcuts?";
-                                            clicked => { root.word-help-open = !root.word-help-open; }
-                                            Tooltip { text: @markdown("What are word shortcuts?"); }
+                                        if !root.word-help-open : Rectangle {
+                                            height: word-shortcut-hint.preferred-height;
+                                            word-shortcut-hint := Text {
+                                                x: 27px; width: max(0px, parent.width - 27px); height: parent.height;
+                                                text: "Ctrl+← / → moves by word; Ctrl+Backspace deletes a word.";
+                                                color: root.muted; font-size: 11px; wrap: word-wrap;
+                                                opacity: root.ctrl-as-command ? 1 : 0.4;
+                                            }
                                         }
+                                        if root.word-help-open : WordShortcutHelp { }
                                     }
-                                    if !root.word-help-open : Rectangle {
-                                        height: word-shortcut-hint.preferred-height;
-                                        word-shortcut-hint := Text {
-                                            x: 27px; width: max(0px, parent.width - 27px); height: parent.height;
-                                            text: "Ctrl+← / → moves by word; Ctrl+Backspace deletes a word.";
-                                            color: root.muted; font-size: 11px; wrap: word-wrap;
-                                            opacity: root.ctrl-as-command ? 1 : 0.4;
-                                        }
-                                    }
-                                    if root.word-help-open : WordShortcutHelp { }
                                 }
-                            }
-                            CheckBox {
-                                text: "Keep the pointer on the Mac screen in full screen";
-                                checked <=> root.confine-pointer;
-                                toggled => { root.save-preferences(); }
+                                CheckBox {
+                                    text: "Keep the pointer on the Mac screen in full screen";
+                                    checked <=> root.confine-pointer;
+                                    toggled => { root.save-preferences(); }
+                                }
                             }
                             VerticalLayout {
                                 spacing: 2px;

@@ -2883,8 +2883,8 @@ mod tests {
             let pointer_top = lines[2].0;
             let gap = (pointer_top - hint_bottom - 1) as f32 / scale;
             assert!(
-                gap >= 12.0,
-                "the wrapped hint needs at least 12 logical pixels below it: {gap}px at {scale}x"
+                (12.0..=16.0).contains(&gap),
+                "the wrapped hint needs a compact 12-16 logical pixel gap: {gap}px at {scale}x"
             );
         }
     }
