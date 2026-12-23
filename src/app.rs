@@ -2232,6 +2232,7 @@ pub fn run(
         }
     });
     let weak = app.as_weak();
+    let fullscreen_state = state.clone();
     app.on_fullscreen_requested(move || {
         if let Some(app) = weak.upgrade() {
             let fullscreen = !app.window().is_fullscreen();
@@ -2240,6 +2241,13 @@ pub fn run(
             app.window().set_fullscreen(fullscreen);
             if app.get_connected() {
                 app.invoke_focus_canvas();
+            }
+            if let Err(error) = fullscreen_state.borrow().audit.event(
+                "application.fullscreen.changed",
+                Level::Info,
+                json!({"ui.fullscreen":fullscreen}),
+            ) {
+                notify(&app, error);
             }
         }
     });
@@ -2758,6 +2766,13 @@ pub fn run(
             if let Err(error) = result {
                 notify(&app, error);
             }
+            // Keep native full-screen presentation steady on variable-refresh displays, even
+            // when the Mac sends no new picture. Repainting does not count as a new desktop FPS.
+            if app.get_immersive() && app.get_connected()
+                && app.window().with_winit_window(|window| window.has_focus()).is_some_and(|focused| focused)
+            {
+                app.window().request_redraw();
+            }
         },
     );
     let ran = app.run();
@@ -2784,6 +2799,83 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_shortcut_hint_keeps_a_clear_gap_before_the_pointer_option_at_windows_scaling() {
+        use slint::{
+            PhysicalSize, Rgb8Pixel,
+            platform::{
+                Platform, WindowAdapter, WindowEvent,
+                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+                update_timers_and_animations,
+            },
+        };
+
+        struct Headless(Rc<MinimalSoftwareWindow>);
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
+        let app = App::new().unwrap();
+        app.show().unwrap();
+        app.set_motion_enabled(false);
+        app.set_dark_theme(true);
+        app.set_editor_open(false);
+        let checked = Rgb8Pixel::new(10, 132, 255);
+        for scale in [1.5, 1.0, 2.0] {
+            window.dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
+            let width = (1240.0 * scale) as usize;
+            let height = (900.0 * scale) as usize;
+            window.set_size(PhysicalSize::new(width as u32, height as u32));
+            update_timers_and_animations();
+            let mut pixels = vec![Rgb8Pixel::default(); width * height];
+            window.request_redraw();
+            assert!(window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, width);
+            }));
+            let x = (62.0 * scale) as usize;
+            let word_top = (0..height)
+                .find(|&y| pixels[y * width + x] == checked)
+                .unwrap();
+            let text = |y: usize| {
+                &pixels[y * width + (84.0 * scale) as usize..y * width + (310.0 * scale) as usize]
+            };
+            let start = word_top + (30.0 * scale).ceil() as usize;
+            let mut lines: Vec<(usize, usize)> = Vec::new();
+            for y in start..height {
+                if text(y)
+                    .iter()
+                    .any(|pixel| pixel.r.max(pixel.g).max(pixel.b) > 100)
+                {
+                    if let Some(line) = lines.last_mut()
+                        && line.1 + 1 == y
+                    {
+                        line.1 = y;
+                    } else {
+                        lines.push((y, y));
+                    }
+                }
+            }
+            assert!(
+                lines.len() >= 3,
+                "two hint lines followed by the pointer label"
+            );
+            let hint_bottom = lines[1].1;
+            let pointer_top = lines[2].0;
+            let gap = (pointer_top - hint_bottom - 1) as f32 / scale;
+            assert!(
+                gap >= 12.0,
+                "the wrapped hint needs at least 12 logical pixels below it: {gap}px at {scale}x"
+            );
+        }
+    }
 
     #[test]
     fn home_connects_to_a_known_mac_and_only_offers_new_connection_for_an_empty_history() {

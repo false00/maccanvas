@@ -90,6 +90,11 @@ Entering and leaving full screen changes the layout immediately, preserving
 the picture instead of animating the sidebar across it. Ordinary sidebar
 toggles still animate.
 
+While active in full screen, MacCanvas keeps presenting the last picture when
+the Mac is idle, instead of leaving long gaps between native GPU redraws on
+variable-refresh displays. This does not request extra Mac frames or change
+the desktop FPS counter; windowed and background viewing remain demand-driven.
+
 The **Exit full screen** button and bandwidth/FPS display hide after three
 seconds away from the exit button and the reveal area. Just before they hide,
 water-drop ripples spread from the top center of the screen, below the camera.

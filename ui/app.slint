@@ -617,9 +617,9 @@ export component App inherits Window {
                             CheckBox { text: "Ctrl shortcuts act as Command"; checked <=> root.ctrl-as-command; toggled => { root.save-preferences(); } }
                             // Only applies while Ctrl acts as Command, so it sits beneath that option.
                             HorizontalLayout {
-                                padding-left: 27px;
+                                padding-left: 27px; padding-bottom: 8px;
                                 VerticalLayout {
-                                    spacing: 4px;
+                                    spacing: 8px;
                                     HorizontalLayout {
                                         spacing: 2px;
                                         CheckBox {
@@ -634,9 +634,10 @@ export component App inherits Window {
                                             Tooltip { text: @markdown("What are word shortcuts?"); }
                                         }
                                     }
-                                    if !root.word-help-open : HorizontalLayout {
-                                        padding-left: 27px;
-                                        Text {
+                                    if !root.word-help-open : Rectangle {
+                                        height: word-shortcut-hint.preferred-height;
+                                        word-shortcut-hint := Text {
+                                            x: 27px; width: max(0px, parent.width - 27px); height: parent.height;
                                             text: "Ctrl+← / → moves by word; Ctrl+Backspace deletes a word.";
                                             color: root.muted; font-size: 11px; wrap: word-wrap;
                                             opacity: root.ctrl-as-command ? 1 : 0.4;
