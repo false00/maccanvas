@@ -109,11 +109,11 @@ steps instead.
 ## Keyboard
 
 With **Ctrl shortcuts act as Command** enabled, Ctrl shortcuts such as Ctrl+C,
-Ctrl+V, and Ctrl+F reach the Mac as Command shortcuts. Word editing keeps its
-Windows meaning: Ctrl+Left/Right move by word, and Ctrl+Backspace/Delete delete
-a word, because MacCanvas sends Option for those keys, exactly as Alt does. Add
-Shift to select by word. Clear **Ctrl+arrows, Backspace and Delete work by
-word, as in Windows** in the sidebar to send Command for them instead.
+Ctrl+V, and Ctrl+F reach the Mac as Command shortcuts. **Keep Windows word
+shortcuts**, beneath it in the sidebar, keeps word editing as in Windows:
+Ctrl+Left/Right move by word, and Ctrl+Backspace/Delete delete a word, because
+MacCanvas sends Option for those keys, exactly as Alt does. Add Shift to select
+by word. Clear it to send Command for those keys too.
 
 ## Quality and statistics
 

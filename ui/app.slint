@@ -573,10 +573,24 @@ export component App inherits Window {
                             Rectangle { height: 1px; background: root.outline; }
                             Caption { text: "KEYBOARD & MOUSE"; color: root.muted; }
                             CheckBox { text: "Ctrl shortcuts act as Command"; checked <=> root.ctrl-as-command; toggled => { root.save-preferences(); } }
-                            CheckBox {
-                                text: "Ctrl+arrows, Backspace and Delete work by word, as in Windows";
-                                checked <=> root.word-editing; enabled: root.ctrl-as-command;
-                                toggled => { root.save-preferences(); }
+                            // Only applies while Ctrl acts as Command, so it sits beneath that option.
+                            HorizontalLayout {
+                                padding-left: 27px;
+                                VerticalLayout {
+                                    CheckBox {
+                                        text: "Keep Windows word shortcuts";
+                                        checked <=> root.word-editing; enabled: root.ctrl-as-command;
+                                        toggled => { root.save-preferences(); }
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 27px;
+                                        Text {
+                                            text: "Ctrl+←/→ moves by word; Ctrl+Backspace deletes a word.";
+                                            color: root.muted; font-size: 11px; wrap: word-wrap;
+                                            opacity: root.ctrl-as-command ? 1 : 0.4;
+                                        }
+                                    }
+                                }
                             }
                             CheckBox {
                                 text: "Keep the pointer on the Mac screen in full screen";
