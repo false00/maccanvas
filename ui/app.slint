@@ -48,6 +48,34 @@ component TrafficPlot inherits Rectangle {
     }
 }
 
+component ShortcutRow inherits HorizontalLayout {
+    in property <string> keys;
+    in property <string> action;
+    spacing: 8px;
+    Text { width: 104px; text: root.keys; color: GlassTheme.ink; font-size: 11px; font-weight: 600; }
+    Text { text: root.action; color: GlassTheme.ink; font-size: 11px; wrap: word-wrap; horizontal-stretch: 1; }
+}
+
+// Many people use these shortcuts without knowing their name, so spell each one out.
+component WordShortcutHelp inherits Rectangle {
+    border-radius: 10px;
+    background: GlassTheme.dark ? #ffffff10 : #0000000a;
+    accessible-role: groupbox; accessible-label: "About word shortcuts";
+    VerticalLayout {
+        padding: 10px; spacing: 6px;
+        Text { text: "In Windows, holding Ctrl makes these keys work a whole word at a time:"; color: GlassTheme.ink; font-size: 11px; wrap: word-wrap; }
+        VerticalLayout {
+            spacing: 3px;
+            ShortcutRow { keys: "Ctrl+← / →"; action: "Previous / next word"; }
+            ShortcutRow { keys: "Ctrl+Shift+← / →"; action: "Select by word"; }
+            ShortcutRow { keys: "Ctrl+Backspace"; action: "Delete previous word"; }
+            ShortcutRow { keys: "Ctrl+Delete"; action: "Delete next word"; }
+        }
+        Text { text: "The Mac does this with Option instead of Ctrl, so MacCanvas sends Option for these keys."; color: GlassTheme.muted; font-size: 11px; wrap: word-wrap; }
+        Text { text: "Turned off, they act as Command: Ctrl+← / → jump to the start or end of the line, and Ctrl+Backspace deletes back to the line start. In Finder it moves the selected item to the Trash."; color: GlassTheme.muted; font-size: 11px; wrap: word-wrap; }
+    }
+}
+
 // A soft wave band on a circle centered on (center-x, 0): faint crest, trough, then a bright leading crest.
 component RippleWave inherits Rectangle {
     in property <length> center-x;
@@ -121,6 +149,7 @@ export component App inherits Window {
     in property <bool> has-saved: false;
     in-out property <bool> ctrl-as-command: true;
     in-out property <bool> word-editing: true;
+    private property <bool> word-help-open: false;
     in-out property <bool> confine-pointer: false;
     in-out property <bool> fit-smaller-desktops: false;
     in-out property <float> scroll-speed: 100;
@@ -577,19 +606,30 @@ export component App inherits Window {
                             HorizontalLayout {
                                 padding-left: 27px;
                                 VerticalLayout {
-                                    CheckBox {
-                                        text: "Keep Windows word shortcuts";
-                                        checked <=> root.word-editing; enabled: root.ctrl-as-command;
-                                        toggled => { root.save-preferences(); }
-                                    }
+                                    spacing: 4px;
                                     HorizontalLayout {
+                                        spacing: 2px;
+                                        CheckBox {
+                                            text: "Keep Windows word shortcuts";
+                                            checked <=> root.word-editing; enabled: root.ctrl-as-command;
+                                            toggled => { root.save-preferences(); }
+                                        }
+                                        Button {
+                                            icon: @image-url("../assets/info.svg"); quiet: true;
+                                            accessible-label: root.word-help-open ? "Hide word shortcut help" : "What are word shortcuts?";
+                                            clicked => { root.word-help-open = !root.word-help-open; }
+                                            Tooltip { text: @markdown("What are word shortcuts?"); }
+                                        }
+                                    }
+                                    if !root.word-help-open : HorizontalLayout {
                                         padding-left: 27px;
                                         Text {
-                                            text: "Ctrl+←/→ moves by word; Ctrl+Backspace deletes a word.";
+                                            text: "Ctrl+← / → moves by word; Ctrl+Backspace deletes a word.";
                                             color: root.muted; font-size: 11px; wrap: word-wrap;
                                             opacity: root.ctrl-as-command ? 1 : 0.4;
                                         }
                                     }
+                                    if root.word-help-open : WordShortcutHelp { }
                                 }
                             }
                             CheckBox {
