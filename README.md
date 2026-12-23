@@ -90,10 +90,11 @@ Entering and leaving full screen changes the layout immediately, preserving
 the picture instead of animating the sidebar across it. Ordinary sidebar
 toggles still animate.
 
-While active in full screen, MacCanvas keeps presenting the last picture when
-the Mac is idle, instead of leaving long gaps between native GPU redraws on
-variable-refresh displays. This does not request extra Mac frames or change
-the desktop FPS counter; windowed and background viewing remain demand-driven.
+Windows HDR can stay enabled. MacCanvas uses Direct3D 12 presentation through
+Windows' desktop compositor rather than legacy OpenGL fullscreen presentation.
+The current Mac stream is still SDR, 8-bit HEVC or VNC: Windows maps it into the
+HDR desktop. This is HDR-display compatibility, not native 10-bit HDR video
+streaming from the Mac. Idle viewing remains demand-driven.
 
 The **Exit full screen** button and bandwidth/FPS display hide after three
 seconds away from the exit button and the reveal area. Just before they hide,
@@ -330,7 +331,7 @@ cargo build --release --locked
 ```
 
 The pinned toolchain builds `target\x86_64-pc-windows-msvc\release\maccanvas.exe`.
-Rust + Slint with GPU rendering, NVIDIA NVDEC or cross-vendor D3D11 decoding on
+Rust + Slint with Direct3D 12 GPU rendering, NVIDIA NVDEC or cross-vendor D3D11 decoding on
 the chosen GPU for supported 8-bit HEVC 4:4:4 streams, a bundled libde265 software
 fallback, and static Microsoft C runtime. D3D11 decoding uses the installed
 Windows HEVC decoder component; NVIDIA NVDEC does not need it or a CUDA toolkit.
@@ -366,6 +367,8 @@ integrated and dedicated GPUs that **Video decoding** can select.
 For fallback testing, set `$env:MACCANVAS_VIDEO_DECODER = 'software'` before
 launching; remove it with `Remove-Item Env:MACCANVAS_VIDEO_DECODER` to return to
 automatic selection. `SLINT_BACKEND=winit-software` selects software UI rendering.
+`SLINT_BACKEND=winit-femtovg` selects legacy OpenGL for diagnostics; it can
+reproduce fullscreen flicker on HDR displays and is not the default.
 Use `MACCANVAS_VIDEO_DECODER=d3d11` to test the Intel/AMD-first D3D11 path on a
 hybrid system, or `MACCANVAS_VIDEO_DECODER=nvdec` to test NVIDIA NVDEC only.
 These are explicit diagnostic overrides that take precedence over **Video
@@ -373,7 +376,8 @@ decoding** in Quality; unset the variable or use `auto` to follow that choice.
 GPU decoding and color conversion use NVDEC or D3D11, followed by a readback for
 the Slint GPU renderer. Direct D3D11/OpenGL texture sharing is experimental and
 disabled by default after failing live presentation testing; it can be requested
-with `MACCANVAS_GPU_PRESENTATION=shared` for diagnostics only. Unsupported streams
+with `MACCANVAS_GPU_PRESENTATION=shared` and `SLINT_BACKEND=winit-femtovg` for
+diagnostics only. Unsupported streams
 or hardware decode errors fall back to libde265. HEVC frames use a bounded
 latest-frame pacer, and cached Mac cursor shapes are drawn locally.
 

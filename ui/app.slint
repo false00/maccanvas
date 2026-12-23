@@ -617,9 +617,9 @@ export component App inherits Window {
                             CheckBox { text: "Ctrl shortcuts act as Command"; checked <=> root.ctrl-as-command; toggled => { root.save-preferences(); } }
                             // Only applies while Ctrl acts as Command, so it sits beneath that option.
                             HorizontalLayout {
-                                padding-left: 27px; padding-bottom: 8px;
+                                padding-left: 27px;
                                 VerticalLayout {
-                                    spacing: 8px;
+                                    spacing: 6px;
                                     HorizontalLayout {
                                         spacing: 2px;
                                         CheckBox {

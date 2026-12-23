@@ -1562,10 +1562,23 @@ pub fn run(
     };
     let path = directory.join("settings.json");
     let settings = Settings::load(&path)?;
-    // A native transparent surface can show through to the Windows desktop in fullscreen.
-    slint::BackendSelector::new()
+    // Direct3D presentation stays in Windows' SDR/HDR compositor instead of switching the
+    // monitor's color mode through the legacy OpenGL full-screen path.
+    let mut backend = slint::BackendSelector::new()
         .backend_name("winit".into())
-        .with_winit_window_attributes_hook(|attributes| attributes.with_transparent(false))
+        .with_winit_window_attributes_hook(|attributes| attributes.with_transparent(false));
+    let legacy_renderer = std::env::var("SLINT_BACKEND").is_ok_and(|backend| {
+        matches!(
+            backend.to_lowercase().as_str(),
+            "winit-software" | "winit-femtovg"
+        )
+    });
+    if !legacy_renderer {
+        let mut graphics = slint::wgpu_30::WGPUSettings::default();
+        graphics.backends = slint::wgpu_30::wgpu::Backends::DX12;
+        backend = backend.require_wgpu_30(slint::wgpu_30::WGPUConfiguration::Automatic(graphics));
+    }
+    backend
         .select()
         .map_err(|error| Error::Display(error.to_string()))?;
     let app = App::new().map_err(|error| Error::Display(error.to_string()))?;
@@ -1684,9 +1697,15 @@ pub fn run(
         let Some(app) = render_app.upgrade() else { return };
         match phase {
             slint::RenderingState::RenderingSetup => {
-                render_state.borrow_mut().gpu_renderer = matches!(api, slint::GraphicsAPI::NativeOpenGL { .. });
+                render_state.borrow_mut().gpu_renderer = matches!(api,
+                    slint::GraphicsAPI::NativeOpenGL { .. } | slint::GraphicsAPI::WGPU30 { .. });
+                let renderer = match api {
+                    slint::GraphicsAPI::WGPU30 { .. } => "direct3d12",
+                    slint::GraphicsAPI::NativeOpenGL { .. } => "opengl",
+                    _ => "software",
+                };
                 let _ = render_state.borrow().audit.event("application.renderer.selected", Level::Info,
-                    json!({"media.renderer":if matches!(api, slint::GraphicsAPI::NativeOpenGL { .. }) { "opengl" } else { "software" }}));
+                    json!({"media.renderer":renderer}));
             }
             slint::RenderingState::BeforeRendering => {
                 let layout = (app.get_canvas_width(), app.get_canvas_height(), app.window().scale_factor());
@@ -2765,13 +2784,6 @@ pub fn run(
             })();
             if let Err(error) = result {
                 notify(&app, error);
-            }
-            // Keep native full-screen presentation steady on variable-refresh displays, even
-            // when the Mac sends no new picture. Repainting does not count as a new desktop FPS.
-            if app.get_immersive() && app.get_connected()
-                && app.window().with_winit_window(|window| window.has_focus()).is_some_and(|focused| focused)
-            {
-                app.window().request_redraw();
             }
         },
     );
