@@ -13,7 +13,7 @@ use std::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::json;
 use slint::{
-    ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
+    ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
     language::{PointerEventButton, PointerEventKind},
     winit_030::{
         EventResult, WinitWindowAccessor,
@@ -35,7 +35,9 @@ use maccanvas::{
     profiles::{self, AuthMode, Profile, Settings},
     render::{Job, Renderer},
     session::{Event, Frames, Request, Session},
-    streaming::{Encoding, StreamSettings, encoding_name, parse_hevc_bitrate_mbps, raw_estimate},
+    streaming::{
+        DecoderGpu, Encoding, StreamSettings, encoding_name, parse_hevc_bitrate_mbps, raw_estimate,
+    },
     telemetry::{self, Monitor},
     theme,
     updates::{self, Updater},
@@ -376,19 +378,201 @@ fn refresh_layout(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     app.set_draw_top(viewport.top);
     app.set_draw_width(viewport.width);
     app.set_draw_height(viewport.height);
-    let scaling = if state.borrow().gpu_renderer {
-        "GPU fit"
-    } else {
-        "Lanczos fit"
-    };
-    app.set_desktop_description(
-        format!(
-            "{} x {}  |  {scaling}",
-            viewport.source.width, viewport.source.height
-        )
-        .into(),
-    );
+    let (summary, details) = describe_view(viewport, state.borrow().gpu_renderer);
+    app.set_desktop_description(summary.into());
+    app.set_desktop_details(details.into());
     Ok(())
+}
+
+/// The Mac's screen size and how large it appears in this window, in plain words.
+fn describe_view(viewport: Viewport, gpu: bool) -> (String, String) {
+    let (source, shown) = (viewport.source, viewport.pixels);
+    let percent =
+        (u64::from(shown.width) * 100 + u64::from(source.width) / 2) / u64::from(source.width);
+    let size = format!("{} × {}", source.width, source.height);
+    let scaled = format!("{} × {}", shown.width, shown.height);
+    let by = if gpu {
+        "by your graphics card"
+    } else {
+        "with sharp Lanczos scaling on the processor"
+    };
+    if shown == source {
+        (
+            format!("Mac screen {size}, actual size"),
+            format!("The Mac's screen is {size} pixels, shown pixel for pixel."),
+        )
+    } else if shown.width < source.width {
+        let percent = percent.clamp(1, 99);
+        (
+            format!("Mac screen {size}, scaled to {percent}%"),
+            format!(
+                "The Mac's screen is {size} pixels, scaled down to {scaled} ({percent}%) {by} to fit this window."
+            ),
+        )
+    } else {
+        let percent = percent.max(101);
+        (
+            format!("Mac screen {size}, enlarged to {percent}%"),
+            format!(
+                "The Mac's screen is {size} pixels, enlarged to {scaled} ({percent}%) {by} to fill this window."
+            ),
+        )
+    }
+}
+
+/// How the picture arrives, in plain words, or `None` to keep the current wording: CopyRect only
+/// moves pixels the Mac already sent, so naming it would just flicker while you scroll.
+fn describe_stream(
+    encoding: i32,
+    decoder: i32,
+    adapter: &str,
+    settings: StreamSettings,
+) -> Option<(String, String)> {
+    let fps = settings.max_fps.min(settings.encoding.fps_ceiling());
+    Some(match encoding {
+        maccanvas::apple_hps::COUNTER_ENCODING => {
+            let video = "High Performance mode streams the Mac's screen as HEVC (H.265) video.";
+            let gpu = if adapter.is_empty() {
+                "your graphics card"
+            } else {
+                adapter
+            };
+            let choice = match settings.decoder_gpu {
+                DecoderGpu::Auto => "the GPU Windows chooses for MacCanvas",
+                DecoderGpu::Integrated => "your integrated GPU, as chosen in Quality",
+                DecoderGpu::Dedicated => "your dedicated GPU, as chosen in Quality",
+            };
+            match decoder {
+                1 | 2 => (
+                    format!("HEVC video up to {fps} FPS, decoded by {gpu}"),
+                    format!(
+                        "{video} It is decoded by {gpu}, {choice}, {}.",
+                        if decoder == 1 {
+                            "with NVIDIA NVDEC"
+                        } else {
+                            "through Direct3D 11"
+                        }
+                    ),
+                ),
+                _ => (
+                    format!("HEVC video up to {fps} FPS, decoded in software"),
+                    format!(
+                        "{video} It is decoded in software on the processor, because no GPU decoder is available for it."
+                    ),
+                ),
+            }
+        }
+        1 => return None,
+        0 => (
+            format!("Standard VNC, uncompressed, up to {fps} updates/s"),
+            "Standard VNC sends only the parts of the Mac's screen that change, without compression."
+                .into(),
+        ),
+        2 | 4 | 5 | 6 | 7 | 16 => {
+            let name = encoding_name(encoding);
+            (
+                format!("Standard VNC, {name} compression, up to {fps} updates/s"),
+                format!(
+                    "Standard VNC sends only the parts of the Mac's screen that change, compressed with {name}."
+                ),
+            )
+        }
+        _ => ("Waiting for the first picture".into(), String::new()),
+    })
+}
+
+/// The streaming settings in plain words, for the status line and its tooltip.
+fn settings_text(settings: StreamSettings) -> String {
+    let fps = settings.max_fps.min(settings.encoding.fps_ceiling());
+    if settings.encoding.is_hevc() {
+        let bitrate = if settings.hevc_bitrate_bps == 0 {
+            "adaptive bitrate".to_owned()
+        } else {
+            format!(
+                "bitrate up to {}",
+                telemetry::rate(f64::from(settings.hevc_bitrate_bps))
+            )
+        };
+        format!(
+            "High Performance HEVC  ·  up to {fps} FPS  ·  {bitrate}  ·  decoding GPU: {}",
+            settings.decoder_gpu.label()
+        )
+    } else {
+        let target = if settings.target_kbps == 0 {
+            "no bandwidth target".to_owned()
+        } else {
+            format!(
+                "{} bandwidth target",
+                telemetry::rate(f64::from(settings.target_kbps) * 1000.0)
+            )
+        };
+        let jpeg = if settings.encoding == Encoding::TightJpeg {
+            format!("  ·  JPEG quality {}", settings.jpeg_quality)
+        } else {
+            String::new()
+        };
+        format!(
+            "Standard VNC, {}  ·  compression effort {}{jpeg}  ·  {target}  ·  up to {fps} updates/s",
+            settings.encoding.label(),
+            settings.compression
+        )
+    }
+}
+
+/// Labels and a note for the decoding-GPU choice, naming the GPU each choice uses.
+fn gpu_choice_text(choices: &maccanvas::render::gpu::Choices) -> (Vec<SharedString>, String) {
+    let single = choices.integrated.is_some() && choices.integrated == choices.dedicated;
+    let options = match (&choices.windows, &choices.integrated, &choices.dedicated) {
+        (Some(windows), Some(integrated), Some(dedicated)) if !single => [
+            format!("Automatic (Windows chooses {windows})"),
+            format!("Integrated GPU: {integrated}"),
+            format!("Dedicated GPU: {dedicated}"),
+        ],
+        _ => [
+            "Automatic (follow Windows)".to_owned(),
+            "Integrated GPU (power saving)".to_owned(),
+            "Dedicated GPU (high performance)".to_owned(),
+        ],
+    };
+    let note = if let Some(decoder) = &choices.decoder_override {
+        format!("MACCANVAS_VIDEO_DECODER={decoder} is set and overrides this choice.")
+    } else if single {
+        format!(
+            "This PC has one GPU, {}, so every choice uses it.",
+            choices.integrated.as_deref().unwrap_or_default()
+        )
+    } else if let Some(windows) = &choices.windows {
+        format!(
+            "Windows currently chooses {windows} for MacCanvas. Automatic follows Windows Settings > System > Display > Graphics. If the chosen GPU can't decode the Mac's video, the processor decodes it instead."
+        )
+    } else {
+        "Windows reported no GPU, so the processor decodes the Mac's video.".into()
+    };
+    (options.into_iter().map(SharedString::from).collect(), note)
+}
+
+/// Lists the GPUs off the UI thread, since Windows may take a moment to answer.
+fn refresh_gpu_choices(app: &App) {
+    let weak = app.as_weak();
+    let spawned = std::thread::Builder::new()
+        .name("maccanvas-gpu-choices".into())
+        .spawn(move || {
+            let choices = maccanvas::render::gpu::choices();
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                let (options, note) = match &choices {
+                    Ok(choices) => gpu_choice_text(choices),
+                    Err(error) => (
+                        gpu_choice_text(&Default::default()).0,
+                        format!("Could not list this PC's GPUs. {error}"),
+                    ),
+                };
+                app.set_decoder_gpu_options(ModelRc::from(Rc::new(VecModel::from(options))));
+                app.set_decoder_gpu_note(note.into());
+            });
+        });
+    if let Err(error) = spawned {
+        app.set_decoder_gpu_note(format!("Could not list this PC's GPUs. {error}").into());
+    }
 }
 
 fn disconnect(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
@@ -547,9 +731,11 @@ fn close_stream(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     app.set_audio_open(false);
     app.set_audio_status("Audio is available with HEVC.".into());
     app.set_frame_image(slint::Image::default());
-    app.set_active_encoding("Waiting for pixels".into());
+    app.set_active_encoding("Waiting for the first picture".into());
+    app.set_encoding_details("".into());
     app.set_status("Disconnected".into());
     app.set_desktop_description("".into());
+    app.set_desktop_details("".into());
     app.set_download_rate("0.0 kbps".into());
     app.set_upload_rate("0.0 kbps".into());
     app.set_fps_text("0 FPS".into());
@@ -904,6 +1090,7 @@ fn stream_form(app: &App, settings: StreamSettings) {
         .into(),
     );
     app.set_max_fps(settings.max_fps.to_string().into());
+    app.set_decoder_gpu_index(settings.decoder_gpu.index());
     app.set_encoding_description(settings.encoding.description().into());
 }
 
@@ -945,36 +1132,14 @@ fn read_stream_form(app: &App) -> Result<StreamSettings> {
             .get_max_fps()
             .parse::<u16>()
             .map_err(|_| Error::Configuration("Maximum update rate must be 1-120".into()))?,
+        decoder_gpu: DecoderGpu::from_index(app.get_decoder_gpu_index())?,
     };
     settings.validate()?;
     Ok(settings)
 }
 
 fn stream_summary(app: &App, settings: StreamSettings) {
-    let target = if settings.encoding.is_hevc() && settings.hevc_bitrate_bps != 0 {
-        format!(
-            "{} HEVC ceiling",
-            telemetry::rate(f64::from(settings.hevc_bitrate_bps))
-        )
-    } else if settings.encoding.is_hevc() {
-        "Adaptive video bitrate".into()
-    } else if settings.target_kbps == 0 {
-        "Automatic (no target)".into()
-    } else {
-        format!(
-            "{} target",
-            telemetry::rate(f64::from(settings.target_kbps) * 1000.0)
-        )
-    };
-    app.set_bandwidth_description(
-        format!(
-            "{}  |  {}  |  Up to {} updates/s",
-            settings.encoding.label(),
-            target,
-            settings.max_fps.min(settings.encoding.fps_ceiling())
-        )
-        .into(),
-    );
+    app.set_bandwidth_description(settings_text(settings).into());
 }
 
 fn guide(app: &App, size: Option<Extent>) {
@@ -1871,6 +2036,12 @@ pub fn run(
         }
     });
     let weak = app.as_weak();
+    app.on_quality_opened(move || {
+        if let Some(app) = weak.upgrade() {
+            refresh_gpu_choices(&app);
+        }
+    });
+    let weak = app.as_weak();
     app.on_reset_streaming(move || {
         if let Some(app) = weak.upgrade() {
             stream_form(&app, StreamSettings::default());
@@ -2499,17 +2670,20 @@ pub fn run(
                     .as_ref()
                     .map(|session| session.counters.clone())
                 {
-                    app.set_active_encoding(
-                        if let Some(decoder) = match counters.decoder.load(Ordering::Relaxed) {
-                            1 => Some("NVIDIA NVDEC"),
-                            2 => Some("D3D11"),
-                            _ => None,
-                        } {
-                            format!("{} | {decoder}", encoding_name(counters.encoding.load(Ordering::Relaxed))).into()
-                        } else {
-                            encoding_name(counters.encoding.load(Ordering::Relaxed)).into()
-                        },
-                    );
+                    let adapter = counters
+                        .decoder_adapter
+                        .lock()
+                        .map(|name| name.clone())
+                        .unwrap_or_default();
+                    if let Some((summary, details)) = describe_stream(
+                        counters.encoding.load(Ordering::Relaxed),
+                        counters.decoder.load(Ordering::Relaxed),
+                        &adapter,
+                        state.settings.streaming,
+                    ) {
+                        app.set_active_encoding(summary.into());
+                        app.set_encoding_details(details.into());
+                    }
                     let (ssh_received,ssh_sent) = state.files.network();
                     let combined = telemetry::Counters::default();
                     combined.received.store(counters.received.load(Ordering::Relaxed).saturating_add(ssh_received),Ordering::Relaxed);
@@ -2812,6 +2986,114 @@ mod tests {
             click(674.0);
             assert_eq!(full_screens.get(), round + 1, "Full screen, hevc: {hevc}");
         }
+    }
+
+    #[test]
+    fn status_line_and_gpu_choices_read_as_plain_words() {
+        let view = |source: (u32, u32), canvas: (f32, f32), enlarge| {
+            let source = Extent::new(source.0, source.1).unwrap();
+            Viewport::fit_to(source, canvas.0, canvas.1, 1.0, enlarge).unwrap()
+        };
+        let line = |viewport, gpu| describe_view(viewport, gpu).0;
+        assert_eq!(
+            line(view((3840, 2160), (1920.0, 1080.0), false), true),
+            "Mac screen 3840 × 2160, scaled to 50%"
+        );
+        assert_eq!(
+            line(view((1280, 720), (1920.0, 1080.0), false), true),
+            "Mac screen 1280 × 720, actual size"
+        );
+        let enlarged = describe_view(view((1280, 720), (1920.0, 1080.0), true), false);
+        assert_eq!(enlarged.0, "Mac screen 1280 × 720, enlarged to 150%");
+        assert!(enlarged.1.contains("1920 × 1080") && enlarged.1.contains("Lanczos"));
+        // Nearly full size still reads as scaled, never as 100%.
+        assert_eq!(
+            line(view((3840, 2160), (3839.0, 2160.0), false), true),
+            "Mac screen 3840 × 2160, scaled to 99%"
+        );
+
+        let hevc = maccanvas::apple_hps::COUNTER_ENCODING;
+        let settings = StreamSettings::default();
+        let (summary, details) =
+            describe_stream(hevc, 2, "Intel(R) UHD Graphics", settings).unwrap();
+        assert_eq!(
+            summary,
+            "HEVC video up to 60 FPS, decoded by Intel(R) UHD Graphics"
+        );
+        assert!(details.contains("the GPU Windows chooses") && details.contains("Direct3D 11"));
+        let dedicated = StreamSettings {
+            decoder_gpu: DecoderGpu::Dedicated,
+            ..settings
+        };
+        let nvidia = describe_stream(hevc, 1, "NVIDIA", dedicated).unwrap().1;
+        assert!(nvidia.contains("dedicated GPU") && nvidia.contains("NVDEC"));
+        assert_eq!(
+            describe_stream(hevc, 0, "", settings).unwrap().0,
+            "HEVC video up to 60 FPS, decoded in software"
+        );
+        let vnc = StreamSettings {
+            encoding: Encoding::Zrle,
+            max_fps: 30,
+            ..settings
+        };
+        assert_eq!(
+            describe_stream(16, 0, "", vnc).unwrap().0,
+            "Standard VNC, ZRLE compression, up to 30 updates/s"
+        );
+        assert!(
+            describe_stream(1, 0, "", vnc).is_none(),
+            "CopyRect keeps the current wording"
+        );
+        assert_eq!(
+            describe_stream(i32::MIN, 0, "", settings).unwrap().0,
+            "Waiting for the first picture"
+        );
+        assert_eq!(
+            settings_text(settings),
+            "High Performance HEVC  ·  up to 60 FPS  ·  adaptive bitrate  ·  decoding GPU: Automatic"
+        );
+
+        use maccanvas::render::gpu::Choices;
+        let hybrid = Choices {
+            windows: Some("Intel(R) UHD Graphics".into()),
+            integrated: Some("Intel(R) UHD Graphics".into()),
+            dedicated: Some("NVIDIA GeForce RTX 4090 Laptop GPU".into()),
+            decoder_override: None,
+        };
+        let labels = |choices: &Choices| {
+            let (options, note) = gpu_choice_text(choices);
+            let options: Vec<String> = options.iter().map(ToString::to_string).collect();
+            (options, note)
+        };
+        let (options, note) = labels(&hybrid);
+        assert_eq!(
+            options,
+            [
+                "Automatic (Windows chooses Intel(R) UHD Graphics)",
+                "Integrated GPU: Intel(R) UHD Graphics",
+                "Dedicated GPU: NVIDIA GeForce RTX 4090 Laptop GPU",
+            ]
+        );
+        assert!(note.starts_with("Windows currently chooses Intel(R) UHD Graphics"));
+        let single = Choices {
+            dedicated: hybrid.integrated.clone(),
+            ..hybrid.clone()
+        };
+        let (options, note) = labels(&single);
+        assert_eq!(options[1], "Integrated GPU (power saving)");
+        assert_eq!(
+            note,
+            "This PC has one GPU, Intel(R) UHD Graphics, so every choice uses it."
+        );
+        let overridden = Choices {
+            decoder_override: Some("nvdec".into()),
+            ..hybrid
+        };
+        assert!(
+            labels(&overridden)
+                .1
+                .contains("MACCANVAS_VIDEO_DECODER=nvdec")
+        );
     }
 
     #[test]

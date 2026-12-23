@@ -19,7 +19,7 @@ One portable viewer. No extra DLLs or subscription.
 - **Easy connections:** searchable Mac list, quick connect, and an animated, collapsible sidebar.
 - **Protected logins:** Windows Credential Manager storage; **Windows Hello is mandatory for every saved login**. Saved passwords cannot be displayed.
 - **Live statistics:** animated download/upload history, automatic kbps/Mbps units, and an optional FPS counter.
-- **HEVC performance modes:** Apple's H.265 stream at up to 30 or 60 FPS, with encrypted control/video, a custom bitrate ceiling, Windows-selected GPU decoding, and a bundled native fallback.
+- **HEVC performance modes:** Apple's H.265 stream at up to 30 or 60 FPS, with encrypted control/video, a custom bitrate ceiling, GPU decoding on the GPU Windows chooses or the integrated or dedicated GPU you pick, and a bundled native fallback.
 - **Mac audio:** optional HEVC-session playback through your Windows output, with local volume and mute controls.
 - **Quality controls:** lossless VNC and JPEG options, maximum update rate, and a VNC bandwidth target, with an in-app comparison guide.
 - **Familiar controls:** mouse, keyboard, smooth Windows-sensitive scrolling with an adjustable Mac scroll speed, full screen, and optional Ctrl-to-Command shortcuts that keep Windows word editing.
@@ -121,6 +121,12 @@ next to it for a list of these shortcuts and what they do when the option is off
 Open **Quality** before or during a connection. The default is **HEVC / H.265
 at up to 60 FPS**, with adaptive bitrate. Existing saved choices are preserved.
 
+The line beneath the Mac's screen says how large the Mac's screen appears, such
+as "Mac screen 3840 × 2160, scaled to 50%", and how the picture arrives, such as
+"HEVC video up to 60 FPS, decoded by Intel(R) UHD Graphics". Hover over it for
+details and the settings in use. Before you connect, it lists the settings the
+next connection will use.
+
 A Mac screen smaller than the window stays at its native size for the sharpest
 picture. To fill the window instead, for example a 1080p Mac on a high-DPI
 Windows display, enable **Enlarge smaller Mac screens to fill the window**.
@@ -153,18 +159,27 @@ can exceed the average, and the Mac may clamp or reject unsupported rates.
 
 | Client GPU | HEVC 4:4:4 decoding | Requirements and verification |
 | --- | --- | --- |
-| Windows-selected NVIDIA GPU | NVDEC preferred; same-adapter D3D11 fallback | Compatible 8-bit 4:4:4 driver; verified on an RTX 4090 Laptop GPU. No CUDA toolkit required. |
+| Selected NVIDIA GPU | NVDEC preferred; same-adapter D3D11 fallback | Compatible 8-bit 4:4:4 driver; verified on an RTX 4090 Laptop GPU. No CUDA toolkit required. |
 | Intel integrated or discrete GPU | D3D11 through Windows Media Foundation | Compatible 4:4:4 driver and the Windows HEVC decoder component; real 4K pixels and recovery verified on Intel UHD Graphics. |
 | AMD integrated or discrete GPU | The same vendor-neutral D3D11 path | Compatible 4:4:4 driver and the Windows HEVC decoder component. Selection/fallback is tested; physical AMD hardware has not been tested for this release. |
 | Missing/unsupported hardware decoder | Bundled libde265 CPU fallback | No Windows codec component is required for software decoding; GPU composition/scaling remains available where supported. |
 
-Integrated-only systems are supported; a discrete GPU is not required. Hardware
-decoding follows **Windows' default GPU selection**, rather than forcing the
-discrete GPU or preferring a GPU vendor. Change the application's preference in
-**Windows Settings > System > Display > Graphics** (Let Windows decide, Power
-saving, or High performance), then restart MacCanvas. Both hardware backends use
-that adapter; if it cannot decode the stream, the bundled software decoder is
-used instead of silently switching to another GPU.
+Integrated-only systems are supported; a discrete GPU is not required. **Video
+decoding** in **Quality** chooses the GPU that decodes HEVC:
+
+- **Automatic** (the default) follows **Windows' GPU selection** for MacCanvas,
+  rather than forcing the discrete GPU or preferring a GPU vendor. Change it in
+  **Windows Settings > System > Display > Graphics** (Let Windows decide, Power
+  saving, or High performance), then restart MacCanvas.
+- **Integrated GPU** uses the GPU Windows ranks for power saving, normally the
+  one built into the processor.
+- **Dedicated GPU** uses the GPU Windows ranks for high performance, normally a
+  separate graphics card.
+
+The list names the GPU each choice uses and says which GPU Windows currently
+chooses; on a PC with one GPU, every choice uses it. Both hardware backends use
+the chosen adapter; if it cannot decode the stream, the bundled software decoder
+is used instead of silently switching to another GPU.
 Hardware decoding is selected only when the adapter supports the stream format, and D3D11
 output must remain decoder-bound AYUV 4:4:4 rather than silently dropping chroma.
 HEVC60 is a ceiling, not a 60 FPS guarantee: older GPUs/CPUs, 4K, and slower links
@@ -172,7 +187,7 @@ may benefit from the HEVC30 preset. Run `--video-info` to inspect the installed
 adapters and decoder components; actual stream negotiation can still fall back.
 
 **Apply** reconnects the current Mac automatically when switching transports or
-HEVC presets, or changing the HEVC bitrate ceiling; saved logins require fresh
+HEVC presets, or changing the HEVC bitrate ceiling or decoding GPU; saved logins require fresh
 Windows Hello approval. Other quality changes apply live. H.264 playback is not supported.
 
 An idle HEVC desktop can remain connected at 0 FPS, including when video resumes
@@ -297,8 +312,8 @@ cargo build --release --locked
 ```
 
 The pinned toolchain builds `target\x86_64-pc-windows-msvc\release\maccanvas.exe`.
-Rust + Slint with GPU rendering, Windows-selected NVIDIA NVDEC or cross-vendor D3D11
-decoding for supported 8-bit HEVC 4:4:4 streams, a bundled libde265 software
+Rust + Slint with GPU rendering, NVIDIA NVDEC or cross-vendor D3D11 decoding on
+the chosen GPU for supported 8-bit HEVC 4:4:4 streams, a bundled libde265 software
 fallback, and static Microsoft C runtime. D3D11 decoding uses the installed
 Windows HEVC decoder component; NVIDIA NVDEC does not need it or a CUDA toolkit.
 Windows releases are built and tested in GitHub Actions.
@@ -327,13 +342,16 @@ Inspect adapter and decoder capabilities without connecting:
 cargo run --release -- --video-info
 ```
 
+Its `gpu_choices` section names the GPU Windows chooses for MacCanvas and the
+integrated and dedicated GPUs that **Video decoding** can select.
+
 For fallback testing, set `$env:MACCANVAS_VIDEO_DECODER = 'software'` before
 launching; remove it with `Remove-Item Env:MACCANVAS_VIDEO_DECODER` to return to
 automatic selection. `SLINT_BACKEND=winit-software` selects software UI rendering.
 Use `MACCANVAS_VIDEO_DECODER=d3d11` to test the Intel/AMD-first D3D11 path on a
 hybrid system, or `MACCANVAS_VIDEO_DECODER=nvdec` to test NVIDIA NVDEC only.
-These are explicit diagnostic overrides; unset the variable or use `auto` to
-follow Windows' GPU selection.
+These are explicit diagnostic overrides that take precedence over **Video
+decoding** in Quality; unset the variable or use `auto` to follow that choice.
 GPU decoding and color conversion use NVDEC or D3D11, followed by a readback for
 the Slint GPU renderer. Direct D3D11/OpenGL texture sharing is experimental and
 disabled by default after failing live presentation testing; it can be requested

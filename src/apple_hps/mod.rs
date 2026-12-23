@@ -354,13 +354,16 @@ impl Client {
         let decoder = native_hevc::Decoder::new().map_err(failed)?;
         let mut hardware = None;
         if prefer_hardware && crate::render::gpu::hardware_enabled()? {
-            match crate::render::gpu::candidates() {
+            match crate::render::gpu::candidates(settings.decoder_gpu) {
                 Ok(candidates) => {
                     for candidate in candidates {
                         match crate::render::gpu::Decoder::new(&candidate, canvas) {
                             Ok(selected) => {
                                 scope.event("media.hevc.hardware.selected", Level::Info,
-                                    json!({"media.decoder":candidate.backend.name(),"gpu.adapter.name":candidate.name}))?;
+                                    json!({"media.decoder":candidate.backend.name(),"gpu.adapter.name":candidate.name,"gpu.choice":settings.decoder_gpu}))?;
+                                if let Ok(mut adapter) = counters.decoder_adapter.lock() {
+                                    adapter.clone_from(&candidate.name);
+                                }
                                 hardware = Some(selected);
                                 break;
                             }

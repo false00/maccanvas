@@ -17,8 +17,10 @@ use windows::{
                     DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_FORMAT_P010,
                     DXGI_FORMAT_Y410,
                 },
-                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIAdapter,
-                IDXGIDevice, IDXGIFactory1,
+                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND,
+                DXGI_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                DXGI_GPU_PREFERENCE_MINIMUM_POWER, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice,
+                IDXGIFactory1, IDXGIFactory6,
             },
         },
     },
@@ -27,6 +29,7 @@ use windows::{
 
 use crate::error::{Error, Result};
 use crate::geometry::Extent;
+use crate::streaming::DecoderGpu;
 
 pub mod interop;
 pub mod mf;
@@ -92,12 +95,12 @@ pub struct Candidate {
 fn candidate_order(
     adapters: &[Adapter],
     requested: Option<&str>,
-    windows_adapter: Option<u64>,
+    chosen_adapter: Option<u64>,
 ) -> Vec<Candidate> {
     let mut candidates = Vec::new();
     if matches!(requested, None | Some("auto")) {
         if let Some(adapter) = adapters.iter().find(|adapter| {
-            Some(adapter.luid) == windows_adapter && adapter.hevc_444 && adapter.error.is_none()
+            Some(adapter.luid) == chosen_adapter && adapter.hevc_444 && adapter.error.is_none()
         }) {
             if adapter.vendor_id == 0x10de {
                 candidates.push(Candidate {
@@ -177,13 +180,45 @@ fn windows_adapter_luid() -> Result<u64> {
     }
 }
 
-fn selected_candidates(adapters: &[Adapter], requested: Option<&str>) -> Result<Vec<Candidate>> {
+/// The first GPU in Windows' ranking for `preference`. Power saving ranks the GPU built into
+/// the processor first; high performance ranks a separate graphics card first.
+fn ranked_adapter_luid(preference: DXGI_GPU_PREFERENCE) -> Result<u64> {
+    let failed = |error| Error::Display(format!("Cannot rank this PC's GPUs: {error}"));
+    let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory1() }.map_err(failed)?;
+    for index in 0..32 {
+        let adapter: IDXGIAdapter1 =
+            match unsafe { factory.EnumAdapterByGpuPreference(index, preference) } {
+                Ok(adapter) => adapter,
+                Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(error) => return Err(failed(error)),
+            };
+        let description = unsafe { adapter.GetDesc1() }.map_err(failed)?;
+        if description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+            return Ok(luid(description.AdapterLuid));
+        }
+    }
+    Err(Error::Display("Windows reported no GPU".into()))
+}
+
+fn chosen_adapter_luid(choice: DecoderGpu) -> Result<u64> {
+    match choice {
+        DecoderGpu::Auto => windows_adapter_luid(),
+        DecoderGpu::Integrated => ranked_adapter_luid(DXGI_GPU_PREFERENCE_MINIMUM_POWER),
+        DecoderGpu::Dedicated => ranked_adapter_luid(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE),
+    }
+}
+
+fn selected_candidates(
+    adapters: &[Adapter],
+    requested: Option<&str>,
+    choice: DecoderGpu,
+) -> Result<Vec<Candidate>> {
     preference(requested)?;
     let preferred = if matches!(requested, None | Some("auto")) {
-        let preferred = windows_adapter_luid()?;
+        let preferred = chosen_adapter_luid(choice)?;
         if !adapters.iter().any(|adapter| adapter.luid == preferred) {
             return Err(Error::Display(
-                "The GPU selected by Windows is no longer available".into(),
+                "The chosen GPU is no longer available".into(),
             ));
         }
         Some(preferred)
@@ -193,12 +228,69 @@ fn selected_candidates(adapters: &[Adapter], requested: Option<&str>) -> Result<
     Ok(candidate_order(adapters, requested, preferred))
 }
 
-pub fn candidates() -> Result<Vec<Candidate>> {
+pub fn candidates(choice: DecoderGpu) -> Result<Vec<Candidate>> {
     if !hardware_enabled()? {
         return Ok(Vec::new());
     }
     let requested = std::env::var("MACCANVAS_VIDEO_DECODER").ok();
-    selected_candidates(&adapters()?, requested.as_deref())
+    selected_candidates(&adapters()?, requested.as_deref(), choice)
+}
+
+/// The GPUs each decoding choice would use, by name. Only the GPU Windows already chooses for
+/// MacCanvas gets a device, so listing them doesn't wake a sleeping graphics card.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Choices {
+    pub windows: Option<String>,
+    pub integrated: Option<String>,
+    pub dedicated: Option<String>,
+    /// `MACCANVAS_VIDEO_DECODER`, when it overrides the choice.
+    pub decoder_override: Option<String>,
+}
+
+pub fn choices() -> Result<Choices> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
+        .map_err(|error| Error::Display(format!("Cannot list this PC's GPUs: {error}")))?;
+    let mut names = Vec::new();
+    for index in 0..32 {
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(adapter) => adapter,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(error) => return Err(Error::Display(format!("Cannot read a GPU: {error}"))),
+        };
+        let description = unsafe { adapter.GetDesc1() }
+            .map_err(|error| Error::Display(format!("Cannot describe a GPU: {error}")))?;
+        if description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 {
+            names.push((
+                luid(description.AdapterLuid),
+                adapter_name(&description.Description),
+            ));
+        }
+    }
+    let name = |found: Result<u64>| {
+        let found = found.ok()?;
+        names
+            .iter()
+            .find(|(luid, _)| *luid == found)
+            .map(|(_, name)| name.clone())
+    };
+    Ok(Choices {
+        windows: name(windows_adapter_luid()),
+        integrated: name(ranked_adapter_luid(DXGI_GPU_PREFERENCE_MINIMUM_POWER)),
+        dedicated: name(ranked_adapter_luid(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)),
+        decoder_override: std::env::var("MACCANVAS_VIDEO_DECODER")
+            .ok()
+            .filter(|value| value != "auto"),
+    })
+}
+
+fn adapter_name(description: &[u16]) -> String {
+    let length = description
+        .iter()
+        .position(|&value| value == 0)
+        .unwrap_or(description.len());
+    String::from_utf16_lossy(&description[..length])
+        .trim()
+        .to_owned()
 }
 
 pub enum Decoder {
@@ -250,7 +342,7 @@ impl Decoder {
 pub fn report() -> Result<serde_json::Value> {
     let adapters = adapters()?;
     let requested = std::env::var("MACCANVAS_VIDEO_DECODER").ok();
-    let hardware = selected_candidates(&adapters, requested.as_deref())?
+    let hardware = selected_candidates(&adapters, requested.as_deref(), DecoderGpu::Auto)?
         .into_iter()
         .map(|candidate| {
             let result = Decoder::new(&candidate, Extent::new(64, 48).expect("fixed probe size"));
@@ -264,6 +356,7 @@ pub fn report() -> Result<serde_json::Value> {
     Ok(serde_json::json!({
         "hardware_enabled":hardware_enabled()?,"software_decoder":"libde265",
         "selection_policy":if matches!(requested.as_deref(), None | Some("auto")) {"windows"} else {"explicit_decoder_override"},
+        "gpu_choices":choices()?,
         "adapters":adapters,"hardware_decoders":hardware,
     }))
 }
@@ -307,14 +400,9 @@ pub fn adapters() -> Result<Vec<Adapter>> {
         if description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
             continue;
         }
-        let length = description
-            .Description
-            .iter()
-            .position(|&value| value == 0)
-            .unwrap_or(description.Description.len());
         let mut information = Adapter {
             index,
-            name: String::from_utf16_lossy(&description.Description[..length]),
+            name: adapter_name(&description.Description),
             vendor_id: description.VendorId,
             device_id: description.DeviceId,
             luid: luid(description.AdapterLuid),

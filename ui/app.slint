@@ -237,6 +237,7 @@ export component App inherits Window {
     in property <string> status: "Ready to connect";
     in-out property <string> error-text;
     in property <string> desktop-description;
+    in property <string> desktop-details;
     in property <image> frame-image;
     in property <float> draw-left;
     in property <float> draw-top;
@@ -246,7 +247,8 @@ export component App inherits Window {
     in property <string> upload-rate: "0.0 kbps";
     in property <string> fps-text: "0 FPS";
     in property <[TrafficBar]> traffic;
-    in property <string> active-encoding: "Waiting for pixels";
+    in property <string> active-encoding: "Waiting for the first picture";
+    in property <string> encoding-details;
     in-out property <int> encoding-index: 0;
     in-out property <float> compression-level: 6;
     in-out property <float> jpeg-quality: 8;
@@ -256,7 +258,11 @@ export component App inherits Window {
     in-out property <string> hevc-mbps: "60";
     in-out property <string> max-fps: "60";
     in property <string> encoding-description;
-    in property <string> bandwidth-description: "Default: HEVC / H.265, adaptive bitrate, up to 60 FPS.";
+    in property <string> bandwidth-description: "High Performance HEVC  ·  up to 60 FPS  ·  adaptive bitrate  ·  decoding GPU: Automatic";
+    in-out property <int> decoder-gpu-index: 0;
+    in property <[string]> decoder-gpu-options: ["Automatic (follow Windows)", "Integrated GPU (power saving)", "Dedicated GPU (high performance)"];
+    in property <string> decoder-gpu-note: "Finding this PC's GPUs...";
+    callback quality-opened();
     in property <[CodecGuide]> codec-guide;
     in property <string> estimate-context;
     in-out property <bool> quality-open: false;
@@ -347,6 +353,7 @@ export component App inherits Window {
     changed width => { root.compact-toolbar = root.width < root.compact-toolbar-below; }
     changed compact-toolbar-below => { root.compact-toolbar = root.width < root.compact-toolbar-below; }
     changed encoding-index => { root.quality-changed(); }
+    changed quality-open => { if root.quality-open { root.quality-opened(); } }
     changed machine-filter => { root.filter-machines(); }
     changed use-saved => { root.username = ""; root.password = ""; }
     changed files-use-saved => { root.files-username = ""; root.files-password = ""; }
@@ -768,9 +775,40 @@ export component App inherits Window {
                         motion: root.motion-enabled;
                     }
                 }
-                if !root.immersive : Text {
-                    text: root.connected ? root.desktop-description + "  |  " + root.active-encoding : root.bandwidth-description;
-                    color: root.muted; font-size: 11px; overflow: elide; height: 22px;
+                // Hover for what the line means and the settings in use.
+                if !root.immersive : Rectangle {
+                    height: 22px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Image { source: @image-url("../assets/info.svg"); colorize: root.muted; width: 12px; height: 12px; accessible-role: none; }
+                        }
+                        Text {
+                            text: root.connected ? root.desktop-description + "  ·  " + root.active-encoding : root.bandwidth-description;
+                            color: root.muted; font-size: 11px; overflow: elide; vertical-alignment: center;
+                        }
+                    }
+                    Tooltip {
+                        // A tooltip is as wide as its content's preferred width, which for
+                        // wrapping text is the longest line unwrapped. Placing the layout by
+                        // hand keeps it out of that measurement, so the card stays 400px wide.
+                        Rectangle {
+                            preferred-width: 400px;
+                            preferred-height: status-details.preferred-height;
+                            status-details := VerticalLayout {
+                                x: 0; y: 0; width: parent.width;
+                                padding: 12px; spacing: 3px;
+                                if root.connected : Text { text: "Picture"; color: GlassTheme.ink; font-size: 12px; font-weight: 600; }
+                                if root.connected : Text { text: root.desktop-details; color: GlassTheme.ink; font-size: 12px; wrap: word-wrap; }
+                                if root.connected && root.encoding-details != "" : Text { text: "Video"; color: GlassTheme.ink; font-size: 12px; font-weight: 600; }
+                                if root.connected && root.encoding-details != "" : Text { text: root.encoding-details; color: GlassTheme.ink; font-size: 12px; wrap: word-wrap; }
+                                Text { text: root.connected ? "Settings in use" : "Settings for the next connection"; color: GlassTheme.ink; font-size: 12px; font-weight: 600; }
+                                Text { text: root.bandwidth-description; color: GlassTheme.ink; font-size: 12px; wrap: word-wrap; }
+                                Text { text: "Change them in Quality."; color: GlassTheme.muted; font-size: 11px; wrap: word-wrap; }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -857,18 +895,27 @@ export component App inherits Window {
                             Caption { text: "Target (Mbps)"; }
                             LineEdit { accessible-label: "Bandwidth target Mbps"; text <=> root.target-mbps; input-type: InputType.decimal; }
                         }
-                        Text { text: root.encoding-index < 2 ? "Adaptive bitrate is the default. A manual ceiling requests your chosen Mbps from the Mac; static screens and encoder limits can lower the actual rate, and bursts may exceed it. Compression, JPEG quality and the VNC bandwidth target do not apply. Apply reconnects when changing transports, HEVC presets or the bitrate ceiling; saved logins require Windows Hello again." : "Automatic means no bandwidth target. A manual target spaces screen requests based on received bytes; bursts can exceed it. Apply reconnects automatically when switching to or from HEVC. Other VNC changes apply live."; color: root.muted; font-size: 12px; wrap: word-wrap; }
+                        Text { text: root.encoding-index < 2 ? "Adaptive bitrate is the default. A manual ceiling requests your chosen Mbps from the Mac; static screens and encoder limits can lower the actual rate, and bursts may exceed it. Compression, JPEG quality and the VNC bandwidth target do not apply. Apply reconnects when changing transports, HEVC presets, the bitrate ceiling or the decoding GPU; saved logins require Windows Hello again." : "Automatic means no bandwidth target. A manual target spaces screen requests based on received bytes; bursts can exceed it. Apply reconnects automatically when switching to or from HEVC. Other VNC changes apply live."; color: root.muted; font-size: 12px; wrap: word-wrap; }
+                        if root.encoding-index < 2 : Caption { text: "Video decoding"; }
+                        if root.encoding-index < 2 : ComboBox {
+                            accessible-label: "Video decoding GPU";
+                            accessible-action-set-value(value) => { self.current-value = value; }
+                            height: 36px;
+                            model: root.decoder-gpu-options;
+                            current-index <=> root.decoder-gpu-index;
+                        }
+                        if root.encoding-index < 2 : Text { text: root.decoder-gpu-note; color: root.muted; font-size: 12px; wrap: word-wrap; }
                         HorizontalLayout {
                             Caption { text: "Frame rate limit"; }
                             LineEdit { accessible-label: "Maximum FPS"; width: 88px; text <=> root.max-fps; input-type: InputType.number; }
                         }
                         CheckBox { text: "Show live FPS counter"; checked <=> root.show-fps; toggled => { root.save-preferences(); } }
+                        Text { text: "FPS counts unique desktop images submitted for display, not monitor refreshes. An idle desktop correctly reads 0 FPS. Traffic measures VNC, HEVC/audio SRTP and SSH payloads in bits/s, excluding TCP/UDP/VPN overhead."; color: root.muted; font-size: 11px; wrap: word-wrap; }
                         CheckBox {
                             text: "Enlarge smaller Mac screens to fill the window";
                             checked <=> root.fit-smaller-desktops;
                             toggled => { root.save-preferences(); root.canvas-resized(); }
                         }
-                        Text { text: "FPS counts unique desktop images submitted for display, not monitor refreshes. An idle desktop correctly reads 0 FPS. Traffic measures VNC, HEVC/audio SRTP and SSH payloads in bits/s, excluding TCP/UDP/VPN overhead."; color: root.muted; font-size: 11px; wrap: word-wrap; }
                     }
                 }
                 if root.help-open : ScrollView {
