@@ -13,9 +13,12 @@ use std::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::json;
 use slint::{
-    ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
+    ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
     language::{PointerEventButton, PointerEventKind},
-    winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent},
+    winit_030::{
+        EventResult, WinitWindowAccessor,
+        winit::{dpi::PhysicalPosition, event::WindowEvent},
+    },
 };
 use uuid::Uuid;
 
@@ -32,7 +35,9 @@ use maccanvas::{
     profiles::{self, AuthMode, Profile, Settings},
     render::{Job, Renderer},
     session::{Event, Frames, Request, Session},
-    streaming::{Encoding, StreamSettings, encoding_name, parse_hevc_bitrate_mbps, raw_estimate},
+    streaming::{
+        DecoderGpu, Encoding, StreamSettings, encoding_name, parse_hevc_bitrate_mbps, raw_estimate,
+    },
     telemetry::{self, Monitor},
     theme,
     updates::{self, Updater},
@@ -93,6 +98,7 @@ struct State {
     last_displayed_frame: u64,
     theme_checked: Instant,
     updater: Updater,
+    pointer_clip: Option<windows::Win32::Foundation::RECT>,
 }
 
 impl State {
@@ -113,6 +119,9 @@ impl State {
         self.audit.event("configuration.saved", Level::Info, json!({
             "profile.count":self.settings.profiles.len(), "ui.sidebar_open":self.settings.sidebar_open,
             "ui.show_fps":self.settings.show_fps, "input.ctrl_as_command":self.settings.ctrl_as_command,
+            "input.windows_word_editing":self.settings.windows_word_editing,
+            "input.confine_pointer":self.settings.confine_pointer,
+            "ui.fit_smaller_desktops":self.settings.fit_smaller_desktops,
             "input.scroll_speed_percent":self.settings.scroll_speed_percent,
             "rfb.streaming":self.settings.streaming,
             "audio.playback":self.settings.audio,
@@ -181,6 +190,17 @@ fn notify(app: &App, error: impl std::fmt::Display) {
 }
 
 fn model(app: &App, state: &State) {
+    let last = state
+        .settings
+        .last_profile_index()
+        .and_then(|index| state.settings.profiles.get(index));
+    app.set_last_connection_name(
+        last.map_or_else(SharedString::default, |profile| profile.name.clone().into()),
+    );
+    app.set_last_connection_detail(last.map_or_else(SharedString::default, |profile| {
+        format!("{}:{}", profile.host, profile.port).into()
+    }));
+    app.set_last_connection_saved(last.is_some_and(|profile| profile.has_saved_credentials));
     let indices = filtered_indices(app, state);
     let rows: Vec<_> = state
         .settings
@@ -308,12 +328,37 @@ fn select(app: &App, state: &Rc<RefCell<State>>, index: Option<usize>) -> Result
     Ok(())
 }
 
+fn quick_connect(app: &App, state: &Rc<RefCell<State>>, index: usize) -> Result<()> {
+    select(app, state, Some(index))?;
+    if app.get_has_saved() {
+        app.invoke_connect_requested();
+    } else {
+        app.set_status(
+            format!(
+                "Enter your login for {} in the sidebar.",
+                app.get_machine_name()
+            )
+            .into(),
+        );
+    }
+    Ok(())
+}
+
 fn preferences(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     let mut state = state.borrow_mut();
     state.settings.ctrl_as_command = app.get_ctrl_as_command();
+    state.settings.windows_word_editing = app.get_word_editing();
+    state.settings.confine_pointer = app.get_confine_pointer();
+    state.settings.fit_smaller_desktops = app.get_fit_smaller_desktops();
     state.settings.sidebar_open = app.get_sidebar_open();
     state.settings.show_fps = app.get_show_fps();
     state.persist()
+}
+
+fn over_fullscreen_reveal_area(window: &slint::Window, position: PhysicalPosition<f64>) -> bool {
+    let scale = f64::from(window.scale_factor());
+    let center = f64::from(window.size().width) / 2.0;
+    (0.0..24.0 * scale).contains(&position.y) && (position.x - center).abs() <= 100.0 * scale
 }
 
 fn refresh_layout(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
@@ -328,7 +373,13 @@ fn refresh_layout(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
         let Some(size) = state.source_size else {
             return Ok(());
         };
-        let viewport = Viewport::fit(size, width, height, dpi)?;
+        let viewport = Viewport::fit_to(
+            size,
+            width,
+            height,
+            dpi,
+            state.settings.fit_smaller_desktops,
+        )?;
         state.layout = (width, height, dpi);
         state.viewport = Some(viewport);
         state.ticket += 1;
@@ -354,19 +405,226 @@ fn refresh_layout(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     app.set_draw_top(viewport.top);
     app.set_draw_width(viewport.width);
     app.set_draw_height(viewport.height);
-    let scaling = if state.borrow().gpu_renderer {
-        "GPU fit"
-    } else {
-        "Lanczos fit"
-    };
-    app.set_desktop_description(
-        format!(
-            "{} x {}  |  {scaling}",
-            viewport.source.width, viewport.source.height
-        )
-        .into(),
-    );
+    let (summary, details) = describe_view(viewport, state.borrow().gpu_renderer);
+    app.set_desktop_description(summary.into());
+    app.set_desktop_details(details.into());
     Ok(())
+}
+
+/// The Mac's screen size and how large it appears in this window, in plain words.
+fn describe_view(viewport: Viewport, gpu: bool) -> (String, String) {
+    let (source, shown) = (viewport.source, viewport.pixels);
+    let percent =
+        (u64::from(shown.width) * 100 + u64::from(source.width) / 2) / u64::from(source.width);
+    let size = format!("{} × {}", source.width, source.height);
+    let scaled = format!("{} × {}", shown.width, shown.height);
+    let by = if gpu {
+        "by your graphics card"
+    } else {
+        "with sharp Lanczos scaling on the processor"
+    };
+    if shown == source {
+        (
+            format!("Mac screen {size}, actual size"),
+            format!("The Mac's screen is {size} pixels, shown pixel for pixel."),
+        )
+    } else if shown.width < source.width {
+        let percent = percent.clamp(1, 99);
+        (
+            format!("Mac screen {size}, scaled to {percent}%"),
+            format!(
+                "The Mac's screen is {size} pixels, scaled down to {scaled} ({percent}%) {by} to fit this window."
+            ),
+        )
+    } else {
+        let percent = percent.max(101);
+        (
+            format!("Mac screen {size}, enlarged to {percent}%"),
+            format!(
+                "The Mac's screen is {size} pixels, enlarged to {scaled} ({percent}%) {by} to fill this window."
+            ),
+        )
+    }
+}
+
+/// How the picture arrives, in plain words, or `None` to keep the current wording: CopyRect only
+/// moves pixels the Mac already sent, so naming it would just flicker while you scroll.
+fn describe_stream(
+    encoding: i32,
+    decoder: i32,
+    adapter: &str,
+    settings: StreamSettings,
+) -> Option<(String, String)> {
+    let fps = settings.max_fps.min(settings.encoding.fps_ceiling());
+    Some(match encoding {
+        maccanvas::apple_hps::COUNTER_ENCODING => {
+            let video = "High Performance mode streams the Mac's screen as HEVC (H.265) video.";
+            let gpu = if adapter.is_empty() {
+                "your graphics card"
+            } else {
+                adapter
+            };
+            let choice = match settings.decoder_gpu {
+                DecoderGpu::Auto => "the GPU Windows chooses for MacCanvas",
+                DecoderGpu::Integrated => "your integrated GPU, as chosen in Quality",
+                DecoderGpu::Dedicated => "your dedicated GPU, as chosen in Quality",
+            };
+            match decoder {
+                1 | 2 => (
+                    format!("HEVC video up to {fps} FPS, decoded by {gpu}"),
+                    format!(
+                        "{video} It is decoded by {gpu}, {choice}, {}.",
+                        if decoder == 1 {
+                            "with NVIDIA NVDEC"
+                        } else {
+                            "through Direct3D 11"
+                        }
+                    ),
+                ),
+                _ => (
+                    format!("HEVC video up to {fps} FPS, decoded in software"),
+                    format!(
+                        "{video} It is decoded in software on the processor, because no GPU decoder is available for it."
+                    ),
+                ),
+            }
+        }
+        1 => return None,
+        0 => (
+            format!("Standard VNC, uncompressed, up to {fps} updates/s"),
+            "Standard VNC sends only the parts of the Mac's screen that change, without compression."
+                .into(),
+        ),
+        2 | 4 | 5 | 6 | 7 | 16 => {
+            let name = encoding_name(encoding);
+            (
+                format!("Standard VNC, {name} compression, up to {fps} updates/s"),
+                format!(
+                    "Standard VNC sends only the parts of the Mac's screen that change, compressed with {name}."
+                ),
+            )
+        }
+        _ => ("Waiting for the first picture".into(), String::new()),
+    })
+}
+
+/// The streaming settings in plain words, for the status line and its tooltip.
+fn settings_text(settings: StreamSettings) -> String {
+    let fps = settings.max_fps.min(settings.encoding.fps_ceiling());
+    if settings.encoding.is_hevc() {
+        let bitrate = if settings.hevc_bitrate_bps == 0 {
+            "adaptive bitrate".to_owned()
+        } else {
+            format!(
+                "bitrate up to {}",
+                telemetry::rate(f64::from(settings.hevc_bitrate_bps))
+            )
+        };
+        format!(
+            "High Performance HEVC  ·  up to {fps} FPS  ·  {bitrate}  ·  decoding GPU: {}",
+            settings.decoder_gpu.label()
+        )
+    } else {
+        let target = if settings.target_kbps == 0 {
+            "no bandwidth target".to_owned()
+        } else {
+            format!(
+                "{} bandwidth target",
+                telemetry::rate(f64::from(settings.target_kbps) * 1000.0)
+            )
+        };
+        let jpeg = if settings.encoding == Encoding::TightJpeg {
+            format!("  ·  JPEG quality {}", settings.jpeg_quality)
+        } else {
+            String::new()
+        };
+        format!(
+            "Standard VNC, {}  ·  compression effort {}{jpeg}  ·  {target}  ·  up to {fps} updates/s",
+            settings.encoding.label(),
+            settings.compression
+        )
+    }
+}
+
+/// Labels and a note for the decoding-GPU choice, naming the GPU each choice uses.
+fn gpu_choice_text(choices: &maccanvas::render::gpu::Choices) -> (Vec<SharedString>, String) {
+    let single = choices.integrated.is_some() && choices.integrated == choices.dedicated;
+    let options = match (&choices.windows, &choices.integrated, &choices.dedicated) {
+        (Some(windows), Some(integrated), Some(dedicated)) if !single => [
+            format!("Automatic (Windows chooses {windows})"),
+            format!("Integrated GPU: {integrated}"),
+            format!("Dedicated GPU: {dedicated}"),
+        ],
+        _ => [
+            "Automatic (follow Windows)".to_owned(),
+            "Integrated GPU (power saving)".to_owned(),
+            "Dedicated GPU (high performance)".to_owned(),
+        ],
+    };
+    let note = if let Some(decoder) = &choices.decoder_override {
+        format!("MACCANVAS_VIDEO_DECODER={decoder} is set and overrides this choice.")
+    } else if single && let (Some(windows), Some(gpu)) = (&choices.windows, &choices.integrated) {
+        format!(
+            "Power-saving and high-performance choices both use {gpu}. Windows currently chooses {windows} for Automatic."
+        )
+    } else if let Some(windows) = &choices.windows {
+        format!(
+            "Windows currently chooses {windows} for MacCanvas. Automatic follows Windows Settings > System > Display > Graphics. If the chosen GPU can't decode the Mac's video, the processor decodes it instead."
+        )
+    } else {
+        "Windows reported no GPU, so the processor decodes the Mac's video.".into()
+    };
+    (options.into_iter().map(SharedString::from).collect(), note)
+}
+
+fn log_gpu_choices(scope: &Scope, choices: &Result<maccanvas::render::gpu::Choices>) -> Result<()> {
+    match choices {
+        Ok(choices) => scope.event(
+            "application.gpu.choices",
+            Level::Info,
+            json!({
+                "gpu.windows.adapter.name":choices.windows,
+                "gpu.integrated.adapter.name":choices.integrated,
+                "gpu.dedicated.adapter.name":choices.dedicated,
+                "gpu.decoder.override":choices.decoder_override.is_some(),
+            }),
+        ),
+        Err(error) => scope.event(
+            "application.gpu.choices.failed",
+            Level::Warn,
+            maccanvas::audit::error_attributes(error),
+        ),
+    }
+}
+
+/// Lists the GPUs off the UI thread, since Windows may take a moment to answer.
+fn refresh_gpu_choices(app: &App, scope: Scope) {
+    let weak = app.as_weak();
+    let worker_scope = scope.clone();
+    let spawned = std::thread::Builder::new()
+        .name("maccanvas-gpu-choices".into())
+        .spawn(move || {
+            let choices = maccanvas::render::gpu::choices();
+            let recorded = log_gpu_choices(&worker_scope, &choices);
+            let choices = recorded.and(choices);
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                let (options, note) = match &choices {
+                    Ok(choices) => gpu_choice_text(choices),
+                    Err(error) => (
+                        gpu_choice_text(&Default::default()).0,
+                        format!("Could not list this PC's GPUs. {error}"),
+                    ),
+                };
+                app.set_decoder_gpu_options(ModelRc::from(Rc::new(VecModel::from(options))));
+                app.set_decoder_gpu_note(note.into());
+            });
+        });
+    if let Err(error) = spawned {
+        app.set_decoder_gpu_note(format!("Could not list this PC's GPUs. {error}").into());
+        if let Err(error) = log_gpu_choices(&scope, &Err(error.into())) {
+            notify(app, error);
+        }
+    }
 }
 
 fn disconnect(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
@@ -525,9 +783,11 @@ fn close_stream(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     app.set_audio_open(false);
     app.set_audio_status("Audio is available with HEVC.".into());
     app.set_frame_image(slint::Image::default());
-    app.set_active_encoding("Waiting for pixels".into());
+    app.set_active_encoding("Waiting for the first picture".into());
+    app.set_encoding_details("".into());
     app.set_status("Disconnected".into());
     app.set_desktop_description("".into());
+    app.set_desktop_details("".into());
     app.set_download_rate("0.0 kbps".into());
     app.set_upload_rate("0.0 kbps".into());
     app.set_fps_text("0 FPS".into());
@@ -882,6 +1142,7 @@ fn stream_form(app: &App, settings: StreamSettings) {
         .into(),
     );
     app.set_max_fps(settings.max_fps.to_string().into());
+    app.set_decoder_gpu_index(settings.decoder_gpu.index());
     app.set_encoding_description(settings.encoding.description().into());
 }
 
@@ -923,36 +1184,14 @@ fn read_stream_form(app: &App) -> Result<StreamSettings> {
             .get_max_fps()
             .parse::<u16>()
             .map_err(|_| Error::Configuration("Maximum update rate must be 1-120".into()))?,
+        decoder_gpu: DecoderGpu::from_index(app.get_decoder_gpu_index())?,
     };
     settings.validate()?;
     Ok(settings)
 }
 
 fn stream_summary(app: &App, settings: StreamSettings) {
-    let target = if settings.encoding.is_hevc() && settings.hevc_bitrate_bps != 0 {
-        format!(
-            "{} HEVC ceiling",
-            telemetry::rate(f64::from(settings.hevc_bitrate_bps))
-        )
-    } else if settings.encoding.is_hevc() {
-        "Adaptive video bitrate".into()
-    } else if settings.target_kbps == 0 {
-        "Automatic (no target)".into()
-    } else {
-        format!(
-            "{} target",
-            telemetry::rate(f64::from(settings.target_kbps) * 1000.0)
-        )
-    };
-    app.set_bandwidth_description(
-        format!(
-            "{}  |  {}  |  Up to {} updates/s",
-            settings.encoding.label(),
-            target,
-            settings.max_fps.min(settings.encoding.fps_ceiling())
-        )
-        .into(),
-    );
+    app.set_bandwidth_description(settings_text(settings).into());
 }
 
 fn guide(app: &App, size: Option<Extent>) {
@@ -1035,6 +1274,75 @@ fn begin_explorer_drag(app: &App, state: &mut State) -> Result<Option<NativeDrag
     state.pending_pointer = None;
     state.buttons = 0;
     Ok(Some(drag))
+}
+
+/// Lifts the pointer clip only while it is still the one MacCanvas set: `ClipCursor` is global,
+/// and an app that has just come to the front may already have set its own.
+fn release_pointer_clip(
+    clip: &mut Option<windows::Win32::Foundation::RECT>,
+) -> windows::core::Result<()> {
+    use windows::Win32::{
+        Foundation::RECT,
+        UI::WindowsAndMessaging::{ClipCursor, GetClipCursor},
+    };
+
+    if let Some(ours) = clip.take() {
+        let mut current = RECT::default();
+        unsafe { GetClipCursor(&mut current) }?;
+        if current == ours {
+            unsafe { ClipCursor(None) }?;
+        }
+    }
+    Ok(())
+}
+
+/// Keeps the Windows pointer on the full-screen Mac, if the user asked for it, while MacCanvas is
+/// in front. A Mac file drag frees it so the file can be dropped onto Explorer.
+fn confine_pointer(app: &App, state: &mut State) -> Result<()> {
+    use windows::Win32::{
+        Foundation::{HWND, POINT, RECT},
+        Graphics::Gdi::ClientToScreen,
+        UI::WindowsAndMessaging::{ClipCursor, GetClientRect, GetClipCursor},
+    };
+
+    if !app.get_confine_pointer() && state.pointer_clip.is_none() {
+        return Ok(());
+    }
+    let failed = |error: windows::core::Error| {
+        Error::Display(format!(
+            "Could not keep the pointer on the Mac screen. {error}"
+        ))
+    };
+    let owner = window_handle(app)?;
+    let wanted = app.get_confine_pointer()
+        && app.get_immersive()
+        && state.remote_drag_name.is_none()
+        && native::foreground(owner);
+    if !wanted {
+        return release_pointer_clip(&mut state.pointer_clip).map_err(failed);
+    }
+    let window = HWND(owner as *mut _);
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: Windows writes into valid RECT and POINT values for this window.
+    unsafe { GetClientRect(window, &mut client) }.map_err(failed)?;
+    if !unsafe { ClientToScreen(window, &mut origin) }.as_bool() {
+        return Err(failed(windows::core::Error::from_thread()));
+    }
+    let bounds = RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + client.right,
+        bottom: origin.y + client.bottom,
+    };
+    let mut current = RECT::default();
+    unsafe { GetClipCursor(&mut current) }.map_err(failed)?;
+    // Windows drops the clip on some focus changes, so reapply it whenever it differs.
+    if current != bounds {
+        unsafe { ClipCursor(Some(&bounds)) }.map_err(failed)?;
+    }
+    state.pointer_clip = Some(bounds);
+    Ok(())
 }
 
 fn drop_windows_file(app: &App, state: &State, path: &std::path::Path) -> Result<()> {
@@ -1279,6 +1587,39 @@ pub fn run(
     };
     let path = directory.join("settings.json");
     let settings = Settings::load(&path)?;
+    // Direct3D presentation stays in Windows' SDR/HDR compositor instead of switching the
+    // monitor's color mode through the legacy OpenGL full-screen path.
+    let mut backend = slint::BackendSelector::new()
+        .backend_name("winit".into())
+        .with_winit_window_attributes_hook(|attributes| attributes.with_transparent(false));
+    let renderer_override = std::env::var("SLINT_BACKEND").ok().and_then(|backend| {
+        match backend.to_lowercase().as_str() {
+            "winit-software" => Some("software"),
+            "winit-femtovg" => Some("opengl"),
+            _ => None,
+        }
+    });
+    let requested_renderer = renderer_override.unwrap_or("direct3d12");
+    audit.critical(
+        "application.renderer.requested",
+        Level::Info,
+        json!({
+            "media.renderer":requested_renderer,
+            "media.renderer.override":renderer_override.is_some(),
+        }),
+    )?;
+    if renderer_override.is_none() {
+        let mut graphics = slint::wgpu_30::WGPUSettings::default();
+        graphics.backends = slint::wgpu_30::wgpu::Backends::DX12;
+        backend = backend.require_wgpu_30(slint::wgpu_30::WGPUConfiguration::Automatic(graphics));
+    }
+    if let Err(error) = backend.select() {
+        let error = Error::Display(error.to_string());
+        let mut attributes = maccanvas::audit::error_attributes(&error);
+        attributes["media.renderer"] = json!(requested_renderer);
+        audit.critical("application.renderer.failed", Level::Error, attributes)?;
+        return Err(error);
+    }
     let app = App::new().map_err(|error| Error::Display(error.to_string()))?;
     app.set_dark_theme(match preview_theme {
         Some(dark) => dark,
@@ -1287,6 +1628,9 @@ pub fn run(
     app.set_motion_enabled(theme::motion_enabled()?);
     app.set_glass_enabled(theme::glass_enabled()?);
     app.set_ctrl_as_command(settings.ctrl_as_command);
+    app.set_word_editing(settings.windows_word_editing);
+    app.set_confine_pointer(settings.confine_pointer);
+    app.set_fit_smaller_desktops(settings.fit_smaller_desktops);
     app.set_scroll_speed(f32::from(settings.scroll_speed_percent));
     app.set_sidebar_open(settings.sidebar_open || settings.profiles.is_empty());
     app.set_show_fps(settings.show_fps);
@@ -1376,8 +1720,11 @@ pub fn run(
         last_displayed_frame: 0,
         theme_checked: Instant::now(),
         updater,
+        pointer_clip: None,
     }));
     let render_state = state.clone();
+    let render_audit = state.borrow().audit.clone();
+    let notification_audit = render_audit.clone();
     let render_app = app.as_weak();
     let mut shared_gpu: Option<maccanvas::render::gpu::interop::Interop> = None;
     let readback_requested = !maccanvas::render::gpu::direct_sharing_enabled();
@@ -1387,19 +1734,44 @@ pub fn run(
         None;
     let mut presented = None;
     let mut render_generation = 0;
-    let _ = app.window().set_rendering_notifier(move |phase, api| {
-        let Some(app) = render_app.upgrade() else { return };
+    let rendering_notifier = app.window().set_rendering_notifier(move |phase, api| {
+        let app = render_app.upgrade();
+        if matches!(phase, slint::RenderingState::RenderingTeardown)
+            && let Err(error) = render_audit.event("application.renderer.stopped", Level::Info, json!({}))
+        {
+            if let Some(app) = &app {
+                notify(app, error);
+            } else {
+                eprintln!("MacCanvas renderer shutdown logging failed: {error}");
+            }
+        }
+        let Some(app) = app else { return };
         match phase {
             slint::RenderingState::RenderingSetup => {
-                render_state.borrow_mut().gpu_renderer = matches!(api, slint::GraphicsAPI::NativeOpenGL { .. });
-                let _ = render_state.borrow().audit.event("application.renderer.selected", Level::Info,
-                    json!({"media.renderer":if matches!(api, slint::GraphicsAPI::NativeOpenGL { .. }) { "opengl" } else { "software" }}));
+                render_state.borrow_mut().gpu_renderer = matches!(api,
+                    slint::GraphicsAPI::NativeOpenGL { .. } | slint::GraphicsAPI::WGPU30 { .. });
+                let renderer = match api {
+                    slint::GraphicsAPI::WGPU30 { .. } => "direct3d12",
+                    slint::GraphicsAPI::NativeOpenGL { .. } => "opengl",
+                    _ => "software",
+                };
+                if let Err(error) = render_audit.event("application.renderer.selected", Level::Info,
+                    json!({"media.renderer":renderer})) {
+                    notify(&app, error);
+                }
             }
             slint::RenderingState::BeforeRendering => {
-                let (frame, generation, number, has_frame) = {
+                let layout = (app.get_canvas_width(), app.get_canvas_height(), app.window().scale_factor());
+                let (frame, generation, number, has_frame, previous_layout) = {
                     let state = render_state.borrow();
-                    (state.gpu_frame.clone(), state.generation, state.frame_number, state.source_size.is_some())
+                    (state.gpu_frame.clone(), state.generation, state.frame_number, state.source_size.is_some(), state.layout)
                 };
+                // A native full-screen/DPI resize can request a draw before the next video tick.
+                if has_frame && layout != previous_layout
+                    && let Err(error) = refresh_layout(&app, &render_state)
+                {
+                    notify(&app, error);
+                }
                 if generation != render_generation {
                     shared_gpu = None;
                     fallback_image = None;
@@ -1415,8 +1787,10 @@ pub fn run(
                             Ok(interop) => shared_gpu = Some(interop),
                             Err(error) => {
                                 sharing_failed = true;
-                                let _ = render_state.borrow().audit.event("media.hevc.presentation.fallback", Level::Info,
-                                    json!({"media.presentation":"gpu_readback","error.message":error.to_string()}));
+                                if let Err(error) = render_audit.event("media.hevc.presentation.fallback", Level::Info,
+                                    json!({"media.presentation":"gpu_readback","error.message":error.to_string()})) {
+                                    notify(&app, error);
+                                }
                             }
                         }
                     }
@@ -1426,16 +1800,20 @@ pub fn run(
                             Err(error) => {
                                 interop.finish();
                                 sharing_failed = true;
-                                let _ = render_state.borrow().audit.event("media.hevc.presentation.fallback", Level::Info,
-                                    json!({"media.presentation":"gpu_readback","error.message":error.to_string()}));
+                                if let Err(error) = render_audit.event("media.hevc.presentation.fallback", Level::Info,
+                                    json!({"media.presentation":"gpu_readback","error.message":error.to_string()})) {
+                                    notify(&app, error);
+                                }
                                 None
                             }
                         }
                     } else { None };
                     if let Some(image) = direct {
                         if !sharing_reported {
-                            let _ = render_state.borrow().audit.event("media.hevc.presentation.selected", Level::Info,
-                                json!({"media.presentation":"d3d11_opengl_shared","media.cpu.readback":false}));
+                            if let Err(error) = render_audit.event("media.hevc.presentation.selected", Level::Info,
+                                json!({"media.presentation":"d3d11_opengl_shared","media.cpu.readback":false})) {
+                                notify(&app, error);
+                            }
                             sharing_reported = true;
                         }
                         fallback_image = None;
@@ -1455,8 +1833,10 @@ pub fn run(
                         }
                         if let Some((_, image)) = &fallback_image {
                             if !sharing_reported {
-                                let _ = render_state.borrow().audit.event("media.hevc.presentation.selected", Level::Info,
-                                    json!({"media.presentation":"gpu_readback","media.cpu.readback":true}));
+                                if let Err(error) = render_audit.event("media.hevc.presentation.selected", Level::Info,
+                                    json!({"media.presentation":"gpu_readback","media.cpu.readback":true})) {
+                                    notify(&app, error);
+                                }
                                 sharing_reported = true;
                             }
                             app.set_frame_image(image.clone());
@@ -1486,6 +1866,23 @@ pub fn run(
             _ => (),
         }
     });
+    if let Err(error) = rendering_notifier {
+        if matches!(error, slint::SetRenderingNotifierError::Unsupported)
+            && renderer_override == Some("software")
+        {
+            notification_audit.event(
+                "application.renderer.selected",
+                Level::Info,
+                json!({"media.renderer":"software"}),
+            )?;
+        } else {
+            let error = Error::Display(error.to_string());
+            let mut attributes = maccanvas::audit::error_attributes(&error);
+            attributes["media.renderer"] = json!(requested_renderer);
+            notification_audit.critical("application.renderer.failed", Level::Error, attributes)?;
+            return Err(error);
+        }
+    }
     model(&app, &state.borrow());
     let frame_state = state.clone();
     let frame_app = app.as_weak();
@@ -1731,10 +2128,21 @@ pub fn run(
     app.on_quick_connect(move |index| {
         let Some(app) = weak.upgrade() else { return };
         let index = row_index(&app, &quick_state.borrow(), index);
-        match index.and_then(|index| select(&app, &quick_state, Some(index))) {
-            Ok(()) if app.get_has_saved() => app.invoke_connect_requested(),
-            Ok(()) => (),
-            Err(error) => notify(&app, error),
+        if let Err(error) = index.and_then(|index| quick_connect(&app, &quick_state, index)) {
+            notify(&app, error);
+        }
+    });
+    let weak = app.as_weak();
+    let last_state = state.clone();
+    app.on_reconnect_last(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let index = last_state
+            .borrow()
+            .settings
+            .last_profile_index()
+            .ok_or_else(|| Error::Configuration("There is no saved Mac to reconnect to".into()));
+        if let Err(error) = index.and_then(|index| quick_connect(&app, &last_state, index)) {
+            notify(&app, error);
         }
     });
     let weak = app.as_weak();
@@ -1767,6 +2175,13 @@ pub fn run(
             .and_then(|settings| apply_streaming(&app, &quality_state, settings, false));
         if let Err(error) = result {
             notify(&app, error);
+        }
+    });
+    let weak = app.as_weak();
+    let gpu_choices_scope = state.borrow().audit.clone();
+    app.on_quality_opened(move || {
+        if let Some(app) = weak.upgrade() {
+            refresh_gpu_choices(&app, gpu_choices_scope.clone());
         }
     });
     let weak = app.as_weak();
@@ -1813,6 +2228,9 @@ pub fn run(
             })
             .delete(id)?;
             state.settings.profiles.remove(index);
+            if state.settings.last_connected_profile == Some(id) {
+                state.settings.last_connected_profile = None;
+            }
             state.selected = None;
             state
                 .audit
@@ -1826,6 +2244,37 @@ pub fn run(
                 } else {
                     app.set_editor_open(false);
                 }
+            }
+            Err(error) => notify(&app, error),
+        }
+    });
+    let weak = app.as_weak();
+    let forget_state = state.clone();
+    app.on_forget_login(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let result = (|| -> Result<()> {
+            let mut state = forget_state.borrow_mut();
+            let index = state
+                .selected
+                .ok_or_else(|| Error::Configuration("Select a machine first".into()))?;
+            let id = state.settings.profiles[index].id;
+            (AuditedVault {
+                scope: &state.audit,
+            })
+            .delete(id)?;
+            state.settings.profiles[index].has_saved_credentials = false;
+            state.persist()
+        })();
+        match result {
+            Ok(()) => {
+                app.set_has_saved(false);
+                app.set_use_saved(false);
+                app.set_remember_password(false);
+                model(&app, &forget_state.borrow());
+                app.set_status(
+                    "Saved login removed. This Mac's address and login method can be changed."
+                        .into(),
+                );
             }
             Err(error) => notify(&app, error),
         }
@@ -1881,11 +2330,23 @@ pub fn run(
         }
     });
     let weak = app.as_weak();
+    let fullscreen_state = state.clone();
     app.on_fullscreen_requested(move || {
         if let Some(app) = weak.upgrade() {
             let fullscreen = !app.window().is_fullscreen();
+            app.set_fullscreen_reveal_hovered(false);
             app.set_immersive(fullscreen);
             app.window().set_fullscreen(fullscreen);
+            if app.get_connected() {
+                app.invoke_focus_canvas();
+            }
+            if let Err(error) = fullscreen_state.borrow().audit.event(
+                "application.fullscreen.changed",
+                Level::Info,
+                json!({"ui.fullscreen":fullscreen}),
+            ) {
+                notify(&app, error);
+            }
         }
     });
     let weak = app.as_weak();
@@ -1899,12 +2360,23 @@ pub fn run(
     });
     let weak = app.as_weak();
     let drop_state = state.clone();
-    app.window().on_winit_window_event(move |_, event| {
-        if let WindowEvent::DroppedFile(path) = event
-            && let Some(app) = weak.upgrade()
-            && let Err(error) = drop_windows_file(&app, &drop_state.borrow(), path)
-        {
-            notify(&app, error);
+    app.window().on_winit_window_event(move |window, event| {
+        let Some(app) = weak.upgrade() else {
+            return EventResult::Propagate;
+        };
+        match event {
+            WindowEvent::CursorMoved { position, .. } if app.get_immersive() => {
+                app.set_fullscreen_reveal_hovered(over_fullscreen_reveal_area(window, *position));
+            }
+            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(false) if app.get_immersive() => {
+                app.set_fullscreen_reveal_hovered(false);
+            }
+            WindowEvent::DroppedFile(path) => {
+                if let Err(error) = drop_windows_file(&app, &drop_state.borrow(), path) {
+                    notify(&app, error);
+                }
+            }
+            _ => {}
         }
         EventResult::Propagate
     });
@@ -2006,12 +2478,24 @@ pub fn run(
                     _ => (),
                 }
             }
-            let modifiers = [
-                event.modifiers.shift,
-                event.modifiers.control && !app.get_ctrl_as_command(),
-                event.modifiers.alt,
-                event.modifiers.meta || (event.modifiers.control && app.get_ctrl_as_command()),
-            ];
+            let symbol = keysym(event.text.as_str());
+            // A word key keeps Option while it is held, so its auto-repeat and release match.
+            let word_key = if down {
+                symbol.is_some_and(input::word_edit_key)
+            } else {
+                state.keys.values().copied().any(input::word_edit_key)
+            };
+            let modifiers = input::mac_modifiers(
+                input::WindowsModifiers {
+                    shift: event.modifiers.shift,
+                    control: event.modifiers.control,
+                    alt: event.modifiers.alt,
+                    windows: event.modifiers.meta,
+                },
+                app.get_ctrl_as_command(),
+                app.get_word_editing(),
+                word_key,
+            );
             for (index, keysym) in [input::SHIFT, input::CONTROL, input::OPTION, input::COMMAND]
                 .into_iter()
                 .enumerate()
@@ -2024,7 +2508,7 @@ pub fn run(
                     state.modifiers[index] = modifiers[index];
                 }
             }
-            if let Some(symbol) = keysym(event.text.as_str()) {
+            if let Some(symbol) = symbol {
                 let identifier = if symbol <= 255 {
                     char::from_u32(symbol)
                         .unwrap_or('\0')
@@ -2182,18 +2666,8 @@ pub fn run(
                             }
                             state.reconnect_attempt = 0;
                             state.connection_profile = Some(profile.clone());
-                            if let Some(index) = state
-                                .settings
-                                .profiles
-                                .iter()
-                                .position(|old| old.id == profile.id)
-                            {
-                                state.settings.profiles[index] = profile.clone();
-                                state.selected = Some(index);
-                            } else {
-                                state.settings.profiles.push(profile.clone());
-                                state.selected = Some(state.settings.profiles.len() - 1);
-                            }
+                            let index = state.settings.record_connection(profile.clone());
+                            state.selected = Some(index);
                             state.persist()
                         };
                         app.set_connecting(false);
@@ -2304,6 +2778,7 @@ pub fn run(
                 tick_clipboard(&app, &mut timer_state.borrow_mut())?;
                 files_ui::tick(&app,&mut timer_state.borrow_mut())?;
                 tick_video(&app, &timer_state)?;
+                confine_pointer(&app, &mut timer_state.borrow_mut())?;
                 let explorer_drag = begin_explorer_drag(&app, &mut timer_state.borrow_mut())?;
                 if let Some(drag) = explorer_drag {
                     let weak = app.as_weak();
@@ -2339,17 +2814,20 @@ pub fn run(
                     .as_ref()
                     .map(|session| session.counters.clone())
                 {
-                    app.set_active_encoding(
-                        if let Some(decoder) = match counters.decoder.load(Ordering::Relaxed) {
-                            1 => Some("NVIDIA NVDEC"),
-                            2 => Some("D3D11"),
-                            _ => None,
-                        } {
-                            format!("{} | {decoder}", encoding_name(counters.encoding.load(Ordering::Relaxed))).into()
-                        } else {
-                            encoding_name(counters.encoding.load(Ordering::Relaxed)).into()
-                        },
-                    );
+                    let adapter = counters
+                        .decoder_adapter
+                        .lock()
+                        .map_err(|_| Error::Display("Decoder adapter information is unavailable".into()))?
+                        .clone();
+                    if let Some((summary, details)) = describe_stream(
+                        counters.encoding.load(Ordering::Relaxed),
+                        counters.decoder.load(Ordering::Relaxed),
+                        &adapter,
+                        state.settings.streaming,
+                    ) {
+                        app.set_active_encoding(summary.into());
+                        app.set_encoding_details(details.into());
+                    }
                     let (ssh_received,ssh_sent) = state.files.network();
                     let combined = telemetry::Counters::default();
                     combined.received.store(counters.received.load(Ordering::Relaxed).saturating_add(ssh_received),Ordering::Relaxed);
@@ -2388,8 +2866,18 @@ pub fn run(
             }
         },
     );
-    app.run()
-        .map_err(|error| Error::Display(error.to_string()))?;
+    let ran = app.run();
+    // Never leave the Windows pointer trapped after the window closes.
+    if let Err(error) = release_pointer_clip(&mut state.borrow_mut().pointer_clip) {
+        eprintln!("MacCanvas pointer release failed: {error}");
+    }
+    if let Err(error) = ran {
+        let error = Error::Display(error.to_string());
+        let mut attributes = maccanvas::audit::error_attributes(&error);
+        attributes["media.renderer"] = json!(requested_renderer);
+        notification_audit.critical("application.window.failed", Level::Error, attributes)?;
+        return Err(error);
+    }
     let save_pending = state.borrow_mut().settings_persist_at.take().is_some();
     if save_pending {
         state.borrow().persist()?;
@@ -2408,6 +2896,664 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_probe_logging_records_outcomes_without_environment_values_or_error_payloads() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut guard = maccanvas::audit::Audit::start(directory.path().join("audit")).unwrap();
+        let scope = guard.audit().scope(json!({}));
+        let choices = Ok(maccanvas::render::gpu::Choices {
+            windows: Some("Windows GPU".into()),
+            integrated: Some("Integrated GPU".into()),
+            dedicated: Some("Dedicated GPU".into()),
+            decoder_override: Some("PRIVATE_OVERRIDE_VALUE".into()),
+        });
+        log_gpu_choices(&scope, &choices).unwrap();
+        log_gpu_choices(&scope, &Err(Error::Display("PRIVATE_ERROR_PAYLOAD".into()))).unwrap();
+        guard.shutdown().unwrap();
+
+        let text = std::fs::read_to_string(guard.audit().path()).unwrap();
+        assert!(!text.contains("PRIVATE_OVERRIDE_VALUE"));
+        assert!(!text.contains("PRIVATE_ERROR_PAYLOAD"));
+        let records = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|record| {
+                record["event_name"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("application.gpu.choices")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0]["attributes"]["gpu.windows.adapter.name"],
+            "Windows GPU"
+        );
+        assert_eq!(
+            records[0]["attributes"]["gpu.integrated.adapter.name"],
+            "Integrated GPU"
+        );
+        assert_eq!(
+            records[0]["attributes"]["gpu.dedicated.adapter.name"],
+            "Dedicated GPU"
+        );
+        assert_eq!(records[0]["attributes"]["gpu.decoder.override"], true);
+        assert_eq!(records[1]["event_name"], "application.gpu.choices.failed");
+        assert_eq!(records[1]["severity_text"], "WARN");
+        assert_eq!(records[1]["attributes"]["error.type"], "display");
+    }
+
+    #[test]
+    fn wrapped_shortcut_hint_keeps_a_clear_gap_before_the_pointer_option_at_windows_scaling() {
+        use slint::{
+            PhysicalSize, Rgb8Pixel,
+            platform::{
+                Platform, WindowAdapter, WindowEvent,
+                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+                update_timers_and_animations,
+            },
+        };
+
+        struct Headless(Rc<MinimalSoftwareWindow>);
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
+        let app = App::new().unwrap();
+        app.show().unwrap();
+        app.set_motion_enabled(false);
+        app.set_dark_theme(true);
+        app.set_editor_open(false);
+        let checked = Rgb8Pixel::new(10, 132, 255);
+        for scale in [1.5, 1.0, 2.0] {
+            window.dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
+            let width = (1240.0 * scale) as usize;
+            let height = (900.0 * scale) as usize;
+            window.set_size(PhysicalSize::new(width as u32, height as u32));
+            update_timers_and_animations();
+            let mut pixels = vec![Rgb8Pixel::default(); width * height];
+            window.request_redraw();
+            assert!(window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, width);
+            }));
+            let x = (62.0 * scale) as usize;
+            let word_top = (0..height)
+                .find(|&y| pixels[y * width + x] == checked)
+                .unwrap();
+            let text = |y: usize| {
+                &pixels[y * width + (84.0 * scale) as usize..y * width + (310.0 * scale) as usize]
+            };
+            let start = word_top + (30.0 * scale).ceil() as usize;
+            let mut lines: Vec<(usize, usize)> = Vec::new();
+            for y in start..height {
+                if text(y)
+                    .iter()
+                    .any(|pixel| pixel.r.max(pixel.g).max(pixel.b) > 100)
+                {
+                    if let Some(line) = lines.last_mut()
+                        && line.1 + 1 == y
+                    {
+                        line.1 = y;
+                    } else {
+                        lines.push((y, y));
+                    }
+                }
+            }
+            assert!(
+                lines.len() >= 3,
+                "two hint lines followed by the pointer label"
+            );
+            let hint_bottom = lines[1].1;
+            let pointer_top = lines[2].0;
+            let gap = (pointer_top - hint_bottom - 1) as f32 / scale;
+            assert!(
+                (12.0..=16.0).contains(&gap),
+                "the wrapped hint needs a compact 12-16 logical pixel gap: {gap}px at {scale}x"
+            );
+        }
+    }
+
+    #[test]
+    fn home_connects_to_a_known_mac_and_only_offers_new_connection_for_an_empty_history() {
+        use slint::{
+            LogicalPosition, PhysicalSize, Rgb8Pixel,
+            platform::{
+                Platform, PointerEventButton, WindowAdapter, WindowEvent,
+                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+                update_timers_and_animations,
+            },
+        };
+        use std::cell::Cell;
+
+        struct Headless(Rc<MinimalSoftwareWindow>);
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
+        let app = App::new().unwrap();
+        app.show().unwrap();
+        window.set_size(PhysicalSize::new(1280, 720));
+        app.set_motion_enabled(false);
+        let new_requests = Rc::new(Cell::new(0));
+        let count = new_requests.clone();
+        app.on_new_machine(move || count.set(count.get() + 1));
+        let reconnects = Rc::new(Cell::new(0));
+        let count = reconnects.clone();
+        app.on_reconnect_last(move || count.set(count.get() + 1));
+        let draw = || {
+            update_timers_and_animations();
+            let mut pixels = vec![Rgb8Pixel::default(); 1280 * 720];
+            window.request_redraw();
+            assert!(window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, 1280);
+            }));
+        };
+        let click = || {
+            let position = LogicalPosition::new(640.0, 92.0 + app.get_canvas_height() / 2.0 + 80.0);
+            let button = PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+
+        for (name, saved, expected) in [
+            ("", false, (1, 0)),
+            ("Mac mini", false, (1, 1)),
+            ("Mac mini", true, (1, 2)),
+        ] {
+            app.set_sidebar_open(false);
+            app.set_last_connection_name(name.into());
+            app.set_last_connection_detail("mini.local:5900".into());
+            app.set_last_connection_saved(saved);
+            draw();
+            click();
+            assert_eq!(
+                (new_requests.get(), reconnects.get()),
+                expected,
+                "{name}, saved={saved}"
+            );
+        }
+        app.set_connecting(true);
+        draw();
+        click();
+        assert_eq!(
+            (new_requests.get(), reconnects.get()),
+            (1, 2),
+            "no duplicate connection"
+        );
+    }
+
+    #[test]
+    fn fullscreen_keeps_the_picture_and_changes_layout_without_a_sidebar_animation() {
+        use slint::{
+            PhysicalSize, Rgb8Pixel,
+            platform::{
+                Platform, WindowAdapter,
+                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+                update_timers_and_animations,
+            },
+        };
+        use std::cell::Cell;
+
+        struct Headless(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>);
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+
+            fn duration_since_start(&self) -> Duration {
+                self.1.get()
+            }
+        }
+
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(Headless(window.clone(), clock.clone()))).unwrap();
+        let app = App::new().unwrap();
+        app.show().unwrap();
+        window.set_size(PhysicalSize::new(1280, 720));
+        app.set_motion_enabled(true);
+        app.set_connected(true);
+        let video = Rgb8Pixel::new(50, 100, 150);
+        let mut frame = SharedPixelBuffer::new(2, 2);
+        frame.make_mut_slice().fill(video);
+        app.set_frame_image(slint::Image::from_rgb8(frame));
+
+        let weak = app.as_weak();
+        app.on_canvas_resized(move || {
+            if let Some(app) = weak.upgrade() {
+                app.set_draw_width(app.get_canvas_width());
+                app.set_draw_height(app.get_canvas_height());
+            }
+        });
+        let draw = || {
+            update_timers_and_animations();
+            let size = window.size();
+            let mut pixels = vec![Rgb8Pixel::default(); (size.width * size.height) as usize];
+            window.request_redraw();
+            assert!(window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, size.width as usize);
+            }));
+            pixels
+        };
+        draw();
+        let windowed = (app.get_canvas_width(), app.get_canvas_height());
+        app.set_immersive(true);
+        for elapsed in [0, 16, 100, 200] {
+            clock.set(Duration::from_millis(elapsed));
+            let pixels = draw();
+            assert_eq!(
+                (app.get_canvas_width(), app.get_canvas_height()),
+                (1280.0, 720.0),
+                "the first full-screen picture must already fill the window at {elapsed}ms"
+            );
+            for x in [5, 640, 1275] {
+                assert_eq!(pixels[400 * 1280 + x], video, "picture at x={x}");
+            }
+        }
+        window.set_size(PhysicalSize::new(1600, 900));
+        let pixels = draw();
+        assert_eq!(
+            (app.get_canvas_width(), app.get_canvas_height()),
+            (1600.0, 900.0)
+        );
+        for x in [5, 800, 1595] {
+            assert_eq!(pixels[500 * 1600 + x], video, "resized picture at x={x}");
+        }
+        window.set_size(PhysicalSize::new(1280, 720));
+        app.set_immersive(false);
+        draw();
+        assert_eq!((app.get_canvas_width(), app.get_canvas_height()), windowed);
+        assert!(
+            app.get_sidebar_open(),
+            "full screen preserves the sidebar preference"
+        );
+
+        app.set_sidebar_open(false);
+        draw();
+        clock.set(Duration::from_millis(300));
+        draw();
+        assert!(
+            app.get_canvas_width() > windowed.0 && app.get_canvas_width() < 1256.0,
+            "ordinary sidebar toggles still animate"
+        );
+        clock.set(Duration::from_millis(400));
+        draw();
+        assert_eq!(app.get_canvas_width(), 1256.0);
+        app.set_immersive(true);
+        draw();
+        assert_eq!(
+            (app.get_canvas_width(), app.get_canvas_height()),
+            (1280.0, 720.0)
+        );
+        app.set_immersive(false);
+        draw();
+        assert_eq!(app.get_canvas_width(), 1256.0);
+        assert!(!app.get_sidebar_open(), "a closed sidebar stays closed");
+    }
+
+    #[test]
+    fn fullscreen_ripple_and_controls_hide_without_blocking_remote_input() {
+        use slint::{
+            LogicalPosition, PhysicalSize, Rgb8Pixel,
+            platform::{
+                Platform, PointerEventButton, WindowAdapter, WindowEvent,
+                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+                update_timers_and_animations,
+            },
+        };
+        use std::cell::Cell;
+
+        struct Headless(Rc<MinimalSoftwareWindow>, Rc<Cell<Duration>>);
+
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+
+            fn duration_since_start(&self) -> Duration {
+                self.1.get()
+            }
+        }
+
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let clock = Rc::new(Cell::new(Duration::ZERO));
+        slint::platform::set_platform(Box::new(Headless(window.clone(), clock.clone()))).unwrap();
+        let app = App::new().unwrap();
+        app.show().unwrap();
+        let scale = 1.25;
+        window.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        window.set_size(PhysicalSize::new(1280, 720));
+        app.set_motion_enabled(false);
+        app.set_connected(true);
+        app.set_draw_width(1280.0 / scale);
+        app.set_draw_height(720.0 / scale);
+        let video = Rgb8Pixel::new(50, 100, 150);
+        let mut frame = SharedPixelBuffer::new(2, 2);
+        frame.make_mut_slice().fill(video);
+        app.set_frame_image(slint::Image::from_rgb8(frame));
+
+        let remote_presses = Rc::new(Cell::new(0));
+        let presses = remote_presses.clone();
+        app.on_pointer_event(move |_, _, event| {
+            if event.kind == PointerEventKind::Down {
+                presses.set(presses.get() + 1);
+            }
+        });
+        let exit_requests = Rc::new(Cell::new(0));
+        let requests = exit_requests.clone();
+        app.on_fullscreen_requested(move || requests.set(requests.get() + 1));
+
+        // The top pixel row from the center outward, where the ripple meets the camera edge.
+        let overlays = |controls| {
+            update_timers_and_animations();
+            let mut pixels = vec![Rgb8Pixel::default(); 1280 * 720];
+            window.request_redraw();
+            assert!(window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, 1280);
+            }));
+            assert_eq!(
+                pixels[40 * 1280 + 25] != video,
+                controls,
+                "fullscreen stats"
+            );
+            assert_eq!(
+                pixels[40 * 1280 + 1250] != video,
+                controls,
+                "fullscreen exit"
+            );
+            pixels[2 * 1280 + 640..2 * 1280 + 800].to_vec()
+        };
+        let reach = |row: &[Rgb8Pixel]| {
+            row.iter()
+                .rposition(|pixel| *pixel != video)
+                .map_or(0, |last| last + 1)
+        };
+        let advance = |millis| clock.set(clock.get() + Duration::from_millis(millis));
+        let move_to = |position: LogicalPosition| {
+            let physical = position.to_physical(scale);
+            app.set_fullscreen_reveal_hovered(over_fullscreen_reveal_area(
+                app.window(),
+                PhysicalPosition::new(f64::from(physical.x), f64::from(physical.y)),
+            ));
+            window.dispatch_event(WindowEvent::PointerMoved { position });
+        };
+        let click = |position| {
+            let button = PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+
+        app.set_immersive(true);
+        assert_eq!(reach(&overlays(true)), 0);
+        advance(1499);
+        assert_eq!(reach(&overlays(true)), 0);
+        advance(1);
+        let still = overlays(true);
+        assert!(reach(&still) > 40, "reduced motion shows a still ripple");
+        let ripple = LogicalPosition::new(512.0, 30.0);
+        move_to(ripple);
+        click(ripple);
+        assert_eq!((remote_presses.get(), exit_requests.get()), (1, 0));
+        advance(1499);
+        assert_eq!(
+            overlays(true),
+            still,
+            "reduced motion keeps the ripple still"
+        );
+        advance(1);
+        assert_eq!(reach(&overlays(false)), 0);
+
+        let exit = LogicalPosition::new(970.0, 30.0);
+        move_to(exit);
+        overlays(false);
+        click(exit);
+        assert_eq!((remote_presses.get(), exit_requests.get()), (2, 0));
+        move_to(LogicalPosition::new(613.0, 20.0));
+        overlays(false);
+        move_to(LogicalPosition::new(512.0, 25.0));
+        overlays(false);
+
+        let reveal = LogicalPosition::new(608.0, 20.0);
+        // Passing through the top center doesn't reveal the controls; resting there does.
+        move_to(reveal);
+        overlays(false);
+        advance(200);
+        overlays(false);
+        move_to(LogicalPosition::new(700.0, 20.0));
+        overlays(false);
+        advance(300);
+        overlays(false);
+        move_to(reveal);
+        overlays(false);
+        advance(249);
+        overlays(false);
+        advance(1);
+        overlays(true);
+        click(reveal);
+        assert_eq!((remote_presses.get(), exit_requests.get()), (3, 0));
+        advance(3000);
+        assert_eq!(reach(&overlays(true)), 0, "no ripple while revealed");
+        move_to(exit);
+        overlays(true);
+        advance(3000);
+        assert_eq!(reach(&overlays(true)), 0, "no ripple while on exit");
+        move_to(LogicalPosition::new(512.0, 300.0));
+        app.set_motion_enabled(true);
+        overlays(true);
+        advance(1500);
+        let splash = reach(&overlays(true));
+        advance(400);
+        let spreading = reach(&overlays(true));
+        advance(500);
+        let wide = reach(&overlays(true));
+        assert!(
+            0 < splash && splash < spreading && spreading < wide,
+            "ripple should spread outward: {splash}, {spreading}, {wide}"
+        );
+        advance(600);
+        assert_eq!(
+            reach(&overlays(true)),
+            0,
+            "the ripple ends as the controls start sliding away"
+        );
+        advance(180);
+        overlays(false);
+
+        move_to(reveal);
+        overlays(false);
+        advance(250);
+        overlays(false);
+        advance(180);
+        overlays(true);
+        move_to(exit);
+        click(exit);
+        assert_eq!((remote_presses.get(), exit_requests.get()), (3, 1));
+    }
+
+    #[test]
+    fn narrow_windows_keep_disconnect_on_screen_and_tooltips_keep_buttons_clickable() {
+        use slint::{
+            LogicalPosition, PhysicalSize, Rgb8Pixel,
+            platform::{
+                Platform, PointerEventButton, WindowAdapter, WindowEvent,
+                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+                update_timers_and_animations,
+            },
+        };
+        use std::cell::Cell;
+
+        struct Headless(Rc<MinimalSoftwareWindow>);
+        impl Platform for Headless {
+            fn create_window_adapter(
+                &self,
+            ) -> std::result::Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Headless(window.clone()))).unwrap();
+        let app = App::new().unwrap();
+        app.show().unwrap();
+        app.set_motion_enabled(false);
+        app.set_connected(true);
+        let disconnects = Rc::new(Cell::new(0));
+        let counter = disconnects.clone();
+        app.on_disconnect_requested(move || counter.set(counter.get() + 1));
+        let full_screens = Rc::new(Cell::new(0));
+        let counter = full_screens.clone();
+        app.on_fullscreen_requested(move || counter.set(counter.get() + 1));
+        let click = |x| {
+            let position = LogicalPosition::new(x, 46.0);
+            let button = PointerEventButton::Left;
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        };
+
+        for (round, hevc) in [false, true].into_iter().enumerate() {
+            app.set_hevc_active(hevc);
+            window.set_size(PhysicalSize::new(820, 560));
+            update_timers_and_animations();
+            let mut pixels = vec![Rgb8Pixel::default(); 820 * 560];
+            window.request_redraw();
+            window.draw_if_needed(|renderer| {
+                renderer.render(&mut pixels, 820);
+            });
+            // At the minimum width, the toolbar's right end must still be Disconnect, with
+            // Full screen (which has a tooltip) just before it.
+            click(780.0);
+            assert_eq!(disconnects.get(), round + 1, "Disconnect, hevc: {hevc}");
+            click(674.0);
+            assert_eq!(full_screens.get(), round + 1, "Full screen, hevc: {hevc}");
+        }
+    }
+
+    #[test]
+    fn status_line_and_gpu_choices_read_as_plain_words() {
+        let view = |source: (u32, u32), canvas: (f32, f32), enlarge| {
+            let source = Extent::new(source.0, source.1).unwrap();
+            Viewport::fit_to(source, canvas.0, canvas.1, 1.0, enlarge).unwrap()
+        };
+        let line = |viewport, gpu| describe_view(viewport, gpu).0;
+        assert_eq!(
+            line(view((3840, 2160), (1920.0, 1080.0), false), true),
+            "Mac screen 3840 × 2160, scaled to 50%"
+        );
+        assert_eq!(
+            line(view((1280, 720), (1920.0, 1080.0), false), true),
+            "Mac screen 1280 × 720, actual size"
+        );
+        let enlarged = describe_view(view((1280, 720), (1920.0, 1080.0), true), false);
+        assert_eq!(enlarged.0, "Mac screen 1280 × 720, enlarged to 150%");
+        assert!(enlarged.1.contains("1920 × 1080") && enlarged.1.contains("Lanczos"));
+        // Nearly full size still reads as scaled, never as 100%.
+        assert_eq!(
+            line(view((3840, 2160), (3839.0, 2160.0), false), true),
+            "Mac screen 3840 × 2160, scaled to 99%"
+        );
+
+        let hevc = maccanvas::apple_hps::COUNTER_ENCODING;
+        let settings = StreamSettings::default();
+        let (summary, details) =
+            describe_stream(hevc, 2, "Intel(R) UHD Graphics", settings).unwrap();
+        assert_eq!(
+            summary,
+            "HEVC video up to 60 FPS, decoded by Intel(R) UHD Graphics"
+        );
+        assert!(details.contains("the GPU Windows chooses") && details.contains("Direct3D 11"));
+        let dedicated = StreamSettings {
+            decoder_gpu: DecoderGpu::Dedicated,
+            ..settings
+        };
+        let nvidia = describe_stream(hevc, 1, "NVIDIA", dedicated).unwrap().1;
+        assert!(nvidia.contains("dedicated GPU") && nvidia.contains("NVDEC"));
+        assert_eq!(
+            describe_stream(hevc, 0, "", settings).unwrap().0,
+            "HEVC video up to 60 FPS, decoded in software"
+        );
+        let vnc = StreamSettings {
+            encoding: Encoding::Zrle,
+            max_fps: 30,
+            ..settings
+        };
+        assert_eq!(
+            describe_stream(16, 0, "", vnc).unwrap().0,
+            "Standard VNC, ZRLE compression, up to 30 updates/s"
+        );
+        assert!(
+            describe_stream(1, 0, "", vnc).is_none(),
+            "CopyRect keeps the current wording"
+        );
+        assert_eq!(
+            describe_stream(i32::MIN, 0, "", settings).unwrap().0,
+            "Waiting for the first picture"
+        );
+        assert_eq!(
+            settings_text(settings),
+            "High Performance HEVC  ·  up to 60 FPS  ·  adaptive bitrate  ·  decoding GPU: Automatic"
+        );
+
+        use maccanvas::render::gpu::Choices;
+        let hybrid = Choices {
+            windows: Some("Intel(R) UHD Graphics".into()),
+            integrated: Some("Intel(R) UHD Graphics".into()),
+            dedicated: Some("NVIDIA GeForce RTX 4090 Laptop GPU".into()),
+            decoder_override: None,
+        };
+        let labels = |choices: &Choices| {
+            let (options, note) = gpu_choice_text(choices);
+            let options: Vec<String> = options.iter().map(ToString::to_string).collect();
+            (options, note)
+        };
+        let (options, note) = labels(&hybrid);
+        assert_eq!(
+            options,
+            [
+                "Automatic (Windows chooses Intel(R) UHD Graphics)",
+                "Integrated GPU: Intel(R) UHD Graphics",
+                "Dedicated GPU: NVIDIA GeForce RTX 4090 Laptop GPU",
+            ]
+        );
+        assert!(note.starts_with("Windows currently chooses Intel(R) UHD Graphics"));
+        let single = Choices {
+            dedicated: hybrid.integrated.clone(),
+            ..hybrid.clone()
+        };
+        let (options, note) = labels(&single);
+        assert_eq!(options[1], "Integrated GPU (power saving)");
+        assert_eq!(
+            note,
+            "Power-saving and high-performance choices both use Intel(R) UHD Graphics. Windows currently chooses Intel(R) UHD Graphics for Automatic."
+        );
+        let overridden = Choices {
+            decoder_override: Some("nvdec".into()),
+            ..hybrid
+        };
+        assert!(
+            labels(&overridden)
+                .1
+                .contains("MACCANVAS_VIDEO_DECODER=nvdec")
+        );
+    }
 
     #[test]
     fn named_modifiers_never_become_shortcut_letters() {

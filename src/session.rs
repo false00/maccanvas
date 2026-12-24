@@ -626,8 +626,10 @@ fn run(
             use crate::clipboard::Notice;
             match notice {
                 Notice::Text(text) => {
+                    // Check under the lock so turning sharing off can't race a Mac copy into the queue.
+                    let mut queue = writer_control.clipboard_text.lock().map_err(|_| Error::Clipboard("Clipboard queue is unavailable".into()))?;
                     if writer_control.clipboard_enabled.load(Ordering::Acquire) {
-                        *writer_control.clipboard_text.lock().map_err(|_| Error::Clipboard("Clipboard queue is unavailable".into()))? = Some(Content::text(text));
+                        *queue = Some(Content::text(text));
                     }
                 }
                 Notice::Mode(utf8) => { writer_control.clipboard_utf8.store(utf8, Ordering::Release); }

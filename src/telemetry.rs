@@ -3,7 +3,7 @@ use std::{
     io::{Read, Write},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicI32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -16,6 +16,8 @@ pub struct Counters {
     pub sent: AtomicU64,
     pub encoding: AtomicI32,
     pub decoder: AtomicI32,
+    /// The GPU decoding High Performance video, when one is.
+    pub decoder_adapter: Mutex<String>,
 }
 
 impl Counters {

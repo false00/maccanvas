@@ -116,7 +116,11 @@ impl SshHostKey {
 pub struct Settings {
     pub version: u32,
     pub profiles: Vec<Profile>,
+    #[serde(default)]
+    pub last_connected_profile: Option<Uuid>,
     pub ctrl_as_command: bool,
+    #[serde(default = "enabled")]
+    pub windows_word_editing: bool,
     #[serde(default = "default_scroll_speed")]
     pub scroll_speed_percent: u16,
     #[serde(default, rename = "hello_for_all_connections", skip_serializing)]
@@ -127,6 +131,10 @@ pub struct Settings {
     pub sidebar_open: bool,
     #[serde(default = "enabled")]
     pub show_fps: bool,
+    #[serde(default)]
+    pub fit_smaller_desktops: bool,
+    #[serde(default)]
+    pub confine_pointer: bool,
     #[serde(default)]
     pub streaming: StreamSettings,
     #[serde(default)]
@@ -152,12 +160,16 @@ impl Default for Settings {
         Self {
             version: 1,
             profiles: Vec::new(),
+            last_connected_profile: None,
             ctrl_as_command: true,
+            windows_word_editing: true,
             scroll_speed_percent: DEFAULT_SCROLL_SPEED,
             legacy_hello_for_all: None,
             legacy_dark_theme: None,
             sidebar_open: true,
             show_fps: true,
+            fit_smaller_desktops: false,
+            confine_pointer: false,
             streaming: StreamSettings::default(),
             audio: crate::audio::Settings::default(),
             clipboard_enabled: false,
@@ -168,6 +180,26 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn last_profile_index(&self) -> Option<usize> {
+        match self.last_connected_profile {
+            Some(id) => self.profiles.iter().position(|profile| profile.id == id),
+            None => self.profiles.len().checked_sub(1),
+        }
+    }
+
+    pub fn record_connection(&mut self, profile: Profile) -> usize {
+        let id = profile.id;
+        let index = if let Some(index) = self.profiles.iter().position(|old| old.id == id) {
+            self.profiles[index] = profile;
+            index
+        } else {
+            self.profiles.push(profile);
+            self.profiles.len() - 1
+        };
+        self.last_connected_profile = Some(id);
+        index
+    }
+
     pub fn clipboard_for(&self, hevc: bool) -> bool {
         if hevc {
             self.hevc_clipboard_enabled
@@ -191,6 +223,14 @@ impl Settings {
             if !identifiers.insert(profile.id) {
                 return Err(Error::Configuration("Duplicate machine identifier".into()));
             }
+        }
+        if self
+            .last_connected_profile
+            .is_some_and(|id| !identifiers.contains(&id))
+        {
+            return Err(Error::Configuration(
+                "The last connected Mac is not in the saved Mac list".into(),
+            ));
         }
         let mut endpoints = HashSet::new();
         for key in &self.ssh_host_keys {
@@ -242,6 +282,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn older_settings_offer_the_latest_saved_mac_without_connection_history() {
+        let profile = Profile {
+            id: Uuid::new_v4(),
+            name: "Mac mini".into(),
+            host: "mini.local".into(),
+            port: 5900,
+            authentication: AuthMode::MacLogin,
+            has_saved_credentials: false,
+        };
+        let settings = Settings {
+            profiles: vec![
+                profile.clone(),
+                Profile {
+                    id: Uuid::new_v4(),
+                    name: "Mac Studio".into(),
+                    ..profile
+                },
+            ],
+            ..Settings::default()
+        };
+        let mut older = serde_json::to_value(settings).unwrap();
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("last_connected_profile");
+        let restored: Settings = serde_json::from_value(older).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.last_connected_profile, None);
+        assert_eq!(restored.last_profile_index(), Some(1));
+        assert_eq!(Settings::default().last_profile_index(), None);
+    }
+
+    #[test]
+    fn the_last_successful_mac_survives_restart_and_is_not_replaced_by_saving_another_mac() {
+        let mini = Profile {
+            id: Uuid::new_v4(),
+            name: "Mac mini".into(),
+            host: "mini.local".into(),
+            port: 5900,
+            authentication: AuthMode::MacLogin,
+            has_saved_credentials: true,
+        };
+        let studio = Profile {
+            id: Uuid::new_v4(),
+            name: "Mac Studio".into(),
+            host: "studio.local".into(),
+            ..mini.clone()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut settings = Settings::default();
+        assert_eq!(settings.record_connection(mini.clone()), 0);
+        assert_eq!(settings.record_connection(studio.clone()), 1);
+        settings.profiles[0].name = "Renamed Mac mini".into();
+        settings.profiles.push(Profile {
+            id: Uuid::new_v4(),
+            name: "Not connected yet".into(),
+            has_saved_credentials: false,
+            ..mini
+        });
+        settings.save(&path).unwrap();
+        let mut restored = Settings::load(&path).unwrap();
+        assert_eq!(restored.last_profile_index(), Some(1));
+        assert_eq!(restored.last_connected_profile, Some(studio.id));
+
+        let renamed = restored.profiles[0].clone();
+        assert_eq!(restored.record_connection(renamed.clone()), 0);
+        assert_eq!(restored.profiles.len(), 3);
+        restored.save(&path).unwrap();
+        let again = Settings::load(&path).unwrap();
+        assert_eq!(again.last_profile_index(), Some(0));
+        assert_eq!(again.profiles[0].name, renamed.name);
+
+        restored.profiles.remove(0);
+        assert!(
+            restored.save(&path).is_err(),
+            "a removed Mac cannot be a reconnect target"
+        );
+        restored.last_connected_profile = None;
+        restored.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().last_profile_index(), Some(1));
+    }
+
+    #[test]
     fn hevc_clipboard_is_on_by_default_and_remembers_being_turned_off() {
         let older: Settings =
             serde_json::from_str(r#"{"version":1,"profiles":[],"ctrl_as_command":true}"#).unwrap();
@@ -261,6 +385,9 @@ mod tests {
         let mut settings: Settings =
             serde_json::from_str(r#"{"version":1,"profiles":[],"ctrl_as_command":true}"#).unwrap();
         assert_eq!(settings.scroll_speed_percent, 100);
+        assert!(settings.windows_word_editing);
+        assert!(!settings.fit_smaller_desktops);
+        assert!(!settings.confine_pointer);
         for (percent, valid) in [(1, true), (37, true), (500, true), (0, false), (501, false)] {
             settings.scroll_speed_percent = percent;
             assert_eq!(settings.validate().is_ok(), valid, "{percent}%");

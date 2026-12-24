@@ -121,6 +121,45 @@ impl Encoding {
     }
 }
 
+/// Which GPU decodes High Performance video.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecoderGpu {
+    /// The GPU Windows chooses for MacCanvas (Settings > System > Display > Graphics).
+    #[default]
+    Auto,
+    /// Windows' power-saving GPU, normally the one built into the processor.
+    Integrated,
+    /// Windows' high-performance GPU, normally a separate graphics card.
+    Dedicated,
+}
+
+impl DecoderGpu {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Integrated, Self::Dedicated];
+
+    pub fn from_index(index: i32) -> Result<Self> {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| Self::ALL.get(index).copied())
+            .ok_or_else(|| Error::Configuration("Choose a supported decoding GPU".into()))
+    }
+
+    pub fn index(self) -> i32 {
+        Self::ALL
+            .iter()
+            .position(|&choice| choice == self)
+            .expect("decoding GPU is listed") as i32
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::Integrated => "Integrated",
+            Self::Dedicated => "Dedicated",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StreamSettings {
@@ -130,6 +169,7 @@ pub struct StreamSettings {
     pub target_kbps: u32,
     pub hevc_bitrate_bps: u32,
     pub max_fps: u16,
+    pub decoder_gpu: DecoderGpu,
 }
 
 impl Default for StreamSettings {
@@ -141,6 +181,7 @@ impl Default for StreamSettings {
             target_kbps: 0,
             hevc_bitrate_bps: 0,
             max_fps: 60,
+            decoder_gpu: DecoderGpu::Auto,
         }
     }
 }
@@ -148,7 +189,9 @@ impl Default for StreamSettings {
 impl StreamSettings {
     pub fn requires_reconnect(self, next: Self) -> bool {
         self.encoding.requires_reconnect(next.encoding)
-            || (self.encoding.is_hevc() && self.hevc_bitrate_bps != next.hevc_bitrate_bps)
+            || (self.encoding.is_hevc()
+                && (self.hevc_bitrate_bps != next.hevc_bitrate_bps
+                    || self.decoder_gpu != next.decoder_gpu))
     }
 
     pub fn validate_authentication(self, authentication: crate::profiles::AuthMode) -> Result<()> {
@@ -346,6 +389,13 @@ mod tests {
             hevc_bitrate_bps: manual.hevc_bitrate_bps,
             ..vnc
         }));
+        // The decoder is chosen when HEVC starts, so only a live HEVC session must restart.
+        let dedicated = |settings: StreamSettings| StreamSettings {
+            decoder_gpu: DecoderGpu::Dedicated,
+            ..settings
+        };
+        assert!(current.requires_reconnect(dedicated(current)));
+        assert!(!vnc.requires_reconnect(dedicated(vnc)));
     }
 
     #[test]
@@ -385,8 +435,10 @@ mod tests {
         let existing: StreamSettings =
             serde_json::from_str(r#"{"encoding":"hevc30","max_fps":30}"#).unwrap();
         assert_eq!(existing.hevc_bitrate_bps, 0);
+        assert_eq!(existing.decoder_gpu, DecoderGpu::Auto);
         let manual = StreamSettings {
             hevc_bitrate_bps: 125_500_000,
+            decoder_gpu: DecoderGpu::Integrated,
             ..existing
         };
         let json = serde_json::to_string(&manual).unwrap();

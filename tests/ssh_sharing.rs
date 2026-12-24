@@ -3,7 +3,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -60,6 +60,8 @@ struct Evidence {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     clipboard: Mutex<Vec<u8>>,
     clipboard_failure: AtomicUsize,
+    clipboard_stalls: AtomicBool,
+    clipboard_abandoned: AtomicUsize,
     commands: Mutex<Vec<String>>,
     authentications: AtomicUsize,
     delay_ms: AtomicUsize,
@@ -240,6 +242,16 @@ impl server::Handler for Ssh {
         let mut channel = self.channels.remove(&id).unwrap();
         let data = self.data.clone();
         tokio::spawn(async move {
+            if data.clipboard_stalls.load(Ordering::Relaxed) {
+                // A stuck helper says nothing until the viewer gives up on its channel.
+                while let Some(message) = channel.wait().await {
+                    if matches!(message, ChannelMsg::Close) {
+                        break;
+                    }
+                }
+                data.clipboard_abandoned.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
             let failure = data.clipboard_failure.load(Ordering::Relaxed);
             if failure != 0 {
                 let diagnostic = if failure == 3 {
@@ -754,6 +766,63 @@ fn clipboard_failures_report_safe_diagnostics_and_keep_ssh_connected() {
     );
     assert!(failures[2]["attributes"]["clipboard.helper.reason"].is_null());
     maccanvas::audit::verify(&[audit.audit().path()]).unwrap();
+}
+
+#[test]
+fn cancelling_a_stalled_mac_clipboard_closes_its_channel_and_keeps_ssh_connected() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut audit = Audit::start(directory.path().join("audit")).unwrap();
+    let fixture = Fixture::new();
+    let client = fixture.client(&audit, None, false);
+    connected(&client, &fixture);
+    fixture
+        .evidence
+        .clipboard_stalls
+        .store(true, Ordering::Relaxed);
+    client.command(Command::CopyClipboard).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fixture.evidence.commands.lock().unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the clipboard helper never started"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let cancelled = Instant::now();
+    client.cancel();
+    wait(&client, |event| match event {
+        Event::Failed(_) => true,
+        Event::Clipboard(_) => panic!("A cancelled copy must not replace the Windows clipboard"),
+        Event::Closed => panic!("Cancelling a clipboard copy must not disconnect SSH"),
+        _ => false,
+    });
+    assert!(
+        cancelled.elapsed() < Duration::from_secs(3),
+        "Cancel waited {:?} for a silent Mac",
+        cancelled.elapsed()
+    );
+    while fixture.evidence.clipboard_abandoned.load(Ordering::Relaxed) == 0 {
+        assert!(
+            cancelled.elapsed() < Duration::from_secs(5),
+            "the stalled clipboard channel was left open"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    fixture
+        .evidence
+        .clipboard_stalls
+        .store(false, Ordering::Relaxed);
+    client.command(Command::CopyClipboard).unwrap();
+    wait(&client, |event| match event {
+        Event::Clipboard(text) => {
+            assert_eq!(&*text, CLIPBOARD);
+            true
+        }
+        Event::Failed(error) => panic!("Clipboard did not recover after cancel: {error}"),
+        _ => false,
+    });
+    client.finish().unwrap();
+    audit.shutdown().unwrap();
 }
 
 #[test]

@@ -499,6 +499,38 @@ pub const CONTROL: u32 = 0xffe3;
 pub const OPTION: u32 = 0xffe9;
 pub const COMMAND: u32 = 0xffeb;
 
+/// Left, Right, Backspace and Delete: with Ctrl, Windows moves or deletes by word.
+pub fn word_edit_key(keysym: u32) -> bool {
+    matches!(keysym, 0xff51 | 0xff53 | 0xff08 | 0xffff)
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct WindowsModifiers {
+    pub shift: bool,
+    pub control: bool,
+    pub alt: bool,
+    pub windows: bool,
+}
+
+/// The Mac modifiers to hold, in `[SHIFT, CONTROL, OPTION, COMMAND]` order. When Ctrl acts as
+/// Command, Ctrl with a word-editing key sends Option instead (the Mac's word shortcuts), unless
+/// Alt or the Windows key is also held.
+pub fn mac_modifiers(
+    keys: WindowsModifiers,
+    ctrl_as_command: bool,
+    word_editing: bool,
+    word_key: bool,
+) -> [bool; 4] {
+    let by_word =
+        ctrl_as_command && word_editing && word_key && keys.control && !keys.alt && !keys.windows;
+    [
+        keys.shift,
+        keys.control && !ctrl_as_command,
+        keys.alt || by_word,
+        keys.windows || (keys.control && ctrl_as_command && !by_word),
+    ]
+}
+
 pub fn character_keysym(character: char) -> u32 {
     let code = character as u32;
     if code <= 255 {
@@ -542,6 +574,58 @@ mod tests {
                     .map(|output| (ms, output))
             })
             .collect()
+    }
+
+    #[test]
+    fn ctrl_word_shortcuts_send_option_and_other_ctrl_shortcuts_stay_command() {
+        let ctrl = WindowsModifiers {
+            control: true,
+            ..Default::default()
+        };
+        let ctrl_shift = WindowsModifiers {
+            shift: true,
+            ..ctrl
+        };
+        // [SHIFT, CONTROL, OPTION, COMMAND]
+        assert_eq!(
+            mac_modifiers(ctrl, true, true, true),
+            [false, false, true, false]
+        );
+        assert_eq!(
+            mac_modifiers(ctrl_shift, true, true, true),
+            [true, false, true, false]
+        );
+        assert_eq!(
+            mac_modifiers(ctrl, true, true, false),
+            [false, false, false, true]
+        );
+        assert_eq!(
+            mac_modifiers(ctrl, true, false, true),
+            [false, false, false, true]
+        );
+        assert_eq!(
+            mac_modifiers(ctrl, false, true, true),
+            [false, true, false, false]
+        );
+        for extra in [
+            WindowsModifiers { alt: true, ..ctrl },
+            WindowsModifiers {
+                windows: true,
+                ..ctrl
+            },
+        ] {
+            assert!(mac_modifiers(extra, true, true, true)[3]);
+        }
+        assert!(
+            [0xff51, 0xff53, 0xff08, 0xffff]
+                .into_iter()
+                .all(word_edit_key)
+        );
+        assert!(
+            ![0xff50, 0xff52, 0xff57, u32::from(b'c')]
+                .into_iter()
+                .any(word_edit_key)
+        );
     }
 
     #[test]

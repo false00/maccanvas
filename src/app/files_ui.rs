@@ -37,12 +37,14 @@ pub(super) struct Files {
     sent: u64,
     baseline: (u64, u64),
     pending_clipboard: Option<ClipboardAction>,
+    copy_requested_at: Option<u32>,
 }
 
 impl Files {
     pub fn stop(&mut self, app: &App) {
         self.approval = None;
         self.pending_clipboard = None;
+        self.copy_requested_at = None;
         if let Some(client) = self.client.take() {
             client.close();
             self.retiring.push(client);
@@ -208,6 +210,9 @@ fn clipboard_command(app: &App, state: &State, action: ClipboardAction) -> Resul
 
 fn request_clipboard(app: &App, state: &mut State, action: ClipboardAction) -> Result<()> {
     state.release()?;
+    if matches!(action, ClipboardAction::Copy) {
+        state.files.copy_requested_at = Some(native::sequence());
+    }
     if app.get_files_connected() {
         clipboard_command(app, state, action)?;
         if !app.get_modal_open() {
@@ -591,6 +596,19 @@ pub(super) fn tick(app: &App, state: &mut State) -> Result<()> {
             }
             Event::Clipboard(text) => {
                 app.set_files_busy(false);
+                let requested_at = state.files.copy_requested_at.take();
+                if requested_at.is_some_and(|since| state.clipboard.replaced_since(since)) {
+                    scope(&state.files)?.event(
+                        "clipboard.superseded",
+                        Level::Info,
+                        json!({"clipboard.reason":"windows_clipboard_changed","network.protocol.name":"ssh"}),
+                    )?;
+                    app.set_files_status(
+                        "Kept the newer Windows clipboard. Choose Copy Mac again to replace it."
+                            .into(),
+                    );
+                    continue;
+                }
                 let result = state.clipboard.receive(window_handle(app)?,&text).and_then(|_| {
                     scope(&state.files)?.critical("clipboard.applied",Level::Info,json!({"clipboard.direction":"mac_to_windows","clipboard.text_bytes":text.len(),"network.protocol.name":"ssh"}))
                 });

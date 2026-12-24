@@ -32,6 +32,7 @@ Uninstalling the viewer does not erase audit evidence.
 | Connections | Profile UUID, configured host/port, actual local/remote socket endpoints, protocol, authentication source/type and outcomes, stream-restart requests and generations, duration, byte totals |
 | Consent and vault | Hello requested/completed/denied, safe local denial reasons, credential read/save/delete requests and outcomes; no secret values |
 | SSH trust | Host-key algorithm, SHA-256 fingerprint, first-use approval/pinning, changed-key blocks before credential access |
+| Rendering and GPUs | Requested/selected renderer, initialization failures and teardown, fullscreen state, Windows/integrated/dedicated adapter names and probe failures, hardware decoder attempts and software fallback; no raw environment values |
 | HEVC | Authentication/control/media negotiation stages, codec and geometry, canvas changes and pictures dropped for not matching the canvas, actual first decoded frame, safe RTP/reassembly counters, keyframe recovery and decode failures; no keys, encoded payloads, or images |
 | Audio | Component download size/hash, isolated converter path/PID and lifecycle, format, actual first decoded AAC frame, Mac audio stream changes, authenticated packet/loss/queue counters and playback failures; no audio samples or encoded content |
 | Operations | Settings persistence, directory-browse path/count/failures, numeric SFTP status (`error.code`, `sftp.status_code`), SFTP and High Performance drag-and-drop file-transfer requests/commit/completion/failure/cancellation, selected paths, sizes, source modification time when available, SHA-256 receipts, temporary-file paths and cleanup failures |
@@ -142,3 +143,35 @@ Get-Content "$HOME\.maccanvas\log.json" |
 
 Sanitize metadata before sharing excerpts. Never publish an entire real log as
 an issue attachment by default.
+
+## Viewer diagnostics
+
+Run `--video-info` from the viewer's folder (using its actual executable name):
+
+```powershell
+.\MacCanvas.exe --video-info
+```
+
+It reports available adapters/decoders and the GPUs Windows selects for
+Automatic, Integrated, and Dedicated decoding. Actual stream decoding can
+still fall back if the Mac's video format is unsupported.
+
+The default renderer is Direct3D 12, compatible with Windows HDR displays.
+The current Mac stream remains SDR. For rendering/decoding problems, look for
+`application.renderer.*`, `application.fullscreen.changed`,
+`application.window.failed`, `application.gpu.choices*`, and `media.hevc.hardware.*` /
+`media.hevc.software.selected` events.
+
+These optional environment overrides are for diagnosis, not normal setup:
+
+| Variable | Value | Purpose |
+| --- | --- | --- |
+| `MACCANVAS_VIDEO_DECODER` | `software`, `d3d11`, or `nvdec` | Override the decoding choice in Quality. |
+| `SLINT_BACKEND` | `winit-software` | Use CPU UI rendering to diagnose GPU-renderer startup problems. |
+| `SLINT_BACKEND` | `winit-femtovg` | Use legacy OpenGL; it can reproduce fullscreen flicker on HDR displays. |
+| `MACCANVAS_GPU_PRESENTATION` | `shared` | Experimental D3D11/OpenGL texture sharing; requires the legacy OpenGL renderer and is not the default. |
+
+Remove the overrides to restore Direct3D 12 rendering and the decoding choice
+saved in Quality. `MACCANVAS_VIDEO_DECODER=auto` also follows that saved choice.
+Do not include raw environment values, credentials, or clipboard data in a
+public bug report.
