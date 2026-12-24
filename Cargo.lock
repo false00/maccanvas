@@ -3268,7 +3268,7 @@ dependencies = [
 
 [[package]]
 name = "maccanvas"
-version = "0.5.11"
+version = "0.5.12"
 dependencies = [
  "aes 0.8.4",
  "audio-codec-tool",
