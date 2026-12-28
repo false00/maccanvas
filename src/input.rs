@@ -37,6 +37,7 @@ pub struct ScrollScale {
     horizontal: u32,
     vertical: u32,
     speed_percent: u16,
+    reverse: bool,
 }
 
 impl ScrollScale {
@@ -67,6 +68,7 @@ impl ScrollScale {
             horizontal,
             vertical,
             speed_percent: DEFAULT_SCROLL_SPEED,
+            reverse: false,
         })
     }
 
@@ -75,6 +77,10 @@ impl ScrollScale {
             speed_percent: percent,
             ..self
         }
+    }
+
+    pub fn with_reverse(self, reverse: bool) -> Self {
+        Self { reverse, ..self }
     }
 
     pub fn input(
@@ -89,12 +95,19 @@ impl ScrollScale {
             f64::from(delta_x) / SCROLL_PIXELS_PER_NOTCH,
             f64::from(delta_y) / SCROLL_PIXELS_PER_NOTCH,
         );
+        let direction = |value: f64| {
+            if self.reverse && value != 0.0 {
+                -value
+            } else {
+                value
+            }
+        };
         let input = ScrollInput {
             x,
             y,
             buttons,
-            horizontal: notches.0 * self.lines(self.horizontal),
-            vertical: notches.1 * self.lines(self.vertical),
+            horizontal: direction(notches.0 * self.lines(self.horizontal)),
+            vertical: direction(notches.1 * self.lines(self.vertical)),
             // Classic wheels report whole notches; touchpads and free-spinning wheels do not.
             notched: notches.0.fract() == 0.0 && notches.1.fract() == 0.0,
         };
@@ -441,6 +454,7 @@ pub enum Command {
         keysym: u32,
         down: bool,
     },
+    MissionControl,
     Refresh {
         size: Extent,
         incremental: bool,
@@ -473,6 +487,12 @@ impl Command {
                 }
                 return Ok(());
             }
+            Self::MissionControl => {
+                for (keysym, down) in MISSION_CONTROL_KEYS {
+                    Self::Key { keysym, down }.write(writer)?;
+                }
+                return Ok(());
+            }
             Self::Configure(settings) => return settings.write_encodings(writer),
             Self::Pointer { x, y, buttons } => {
                 writer.write_all(&[5, buttons])?;
@@ -498,6 +518,15 @@ pub const SHIFT: u32 = 0xffe1;
 pub const CONTROL: u32 = 0xffe3;
 pub const OPTION: u32 = 0xffe9;
 pub const COMMAND: u32 = 0xffeb;
+pub const UP_ARROW: u32 = 0xff52;
+
+/// Standard RFB key sequence for macOS's default Mission Control shortcut (Control+Up).
+pub const MISSION_CONTROL_KEYS: [(u32, bool); 4] = [
+    (CONTROL, true),
+    (UP_ARROW, true),
+    (UP_ARROW, false),
+    (CONTROL, false),
+];
 
 /// Left, Right, Backspace and Delete: with Ctrl, Windows moves or deletes by word.
 pub fn word_edit_key(keysym: u32) -> bool {
@@ -510,6 +539,65 @@ pub struct WindowsModifiers {
     pub control: bool,
     pub alt: bool,
     pub windows: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShortcutAction {
+    Forward,
+    TriggerMissionControl,
+    Swallow,
+}
+
+/// Intercepts Ctrl+Alt+Up for remote Mission Control and swallows its key-repeat, key-up, and
+/// trailing modifier releases so lifting Ctrl and Alt never sends a stray modifier tap to the Mac.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MissionControlShortcut {
+    suppress_release: bool,
+}
+
+impl MissionControlShortcut {
+    pub fn reset(&mut self) {
+        self.suppress_release = false;
+    }
+
+    pub fn handle(
+        &mut self,
+        symbol: Option<u32>,
+        modifiers: WindowsModifiers,
+        down: bool,
+        repeat: bool,
+    ) -> ShortcutAction {
+        let chord = symbol == Some(UP_ARROW)
+            && modifiers.control
+            && modifiers.alt
+            && !modifiers.shift
+            && !modifiers.windows;
+        if down && chord {
+            self.suppress_release = true;
+            return if repeat {
+                ShortcutAction::Swallow
+            } else {
+                ShortcutAction::TriggerMissionControl
+            };
+        }
+        if !self.suppress_release {
+            return ShortcutAction::Forward;
+        }
+        if symbol == Some(UP_ARROW) && (!down || repeat) {
+            if !down && !modifiers.control && !modifiers.alt {
+                self.suppress_release = false;
+            }
+            return ShortcutAction::Swallow;
+        }
+        if !down && symbol.is_none() {
+            if !modifiers.control && !modifiers.alt {
+                self.suppress_release = false;
+            }
+            return ShortcutAction::Swallow;
+        }
+        self.suppress_release = false;
+        ShortcutAction::Forward
+    }
 }
 
 /// The Mac modifiers to hold, in `[SHIFT, CONTROL, OPTION, COMMAND]` order. When Ctrl acts as
@@ -548,6 +636,7 @@ mod tests {
         horizontal: 3,
         vertical: 3,
         speed_percent: DEFAULT_SCROLL_SPEED,
+        reverse: false,
     };
 
     fn wheel(horizontal: f64, vertical: f64, notched: bool) -> ScrollInput {
@@ -653,10 +742,33 @@ mod tests {
             horizontal: 0,
             vertical: u32::MAX,
             speed_percent: DEFAULT_SCROLL_SPEED,
+            reverse: false,
         }
         .input(0, 0, 0, 60.0, 60.0)
         .unwrap();
         assert_eq!((page.horizontal, page.vertical), (0.0, 20.0));
+        let reversed = NORMAL_SCROLL
+            .with_speed(150)
+            .with_reverse(true)
+            .input(1, 2, 4, -60.0, 60.0)
+            .unwrap();
+        assert_eq!(
+            reversed,
+            ScrollInput {
+                x: 1,
+                y: 2,
+                buttons: 4,
+                horizontal: 4.5,
+                vertical: -4.5,
+                notched: true,
+            }
+        );
+        let reversed_zero = NORMAL_SCROLL
+            .with_reverse(true)
+            .input(0, 0, 0, 0.0, 60.0)
+            .unwrap();
+        assert!(reversed_zero.horizontal == 0.0 && reversed_zero.horizontal.is_sign_positive());
+        assert_eq!(reversed_zero.vertical, -3.0);
         let touchpad = NORMAL_SCROLL.input(0, 0, 0, 0.0, 15.0).unwrap();
         assert_eq!((touchpad.vertical, touchpad.notched), (0.75, false));
         for delta in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -873,5 +985,106 @@ mod tests {
     fn unicode_keys_use_the_rfb_unicode_namespace() {
         assert_eq!(character_keysym('c'), 0x63);
         assert_eq!(character_keysym('λ'), 0x0100_03bb);
+    }
+
+    #[test]
+    fn mission_control_command_writes_control_up_sequence() {
+        let mut bytes = Vec::new();
+        Command::MissionControl.write(&mut bytes).unwrap();
+        assert_eq!(
+            bytes,
+            [
+                4, 1, 0, 0, 0, 0, 0xff, 0xe3, // Control down
+                4, 1, 0, 0, 0, 0, 0xff, 0x52, // Up down
+                4, 0, 0, 0, 0, 0, 0xff, 0x52, // Up up
+                4, 0, 0, 0, 0, 0, 0xff, 0xe3, // Control up
+            ]
+        );
+    }
+
+    #[test]
+    fn mission_control_shortcut_triggers_once_and_swallows_release_tail() {
+        let mut shortcut = MissionControlShortcut::default();
+        let ctrl_alt = WindowsModifiers {
+            control: true,
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl_only = WindowsModifiers {
+            control: true,
+            ..Default::default()
+        };
+        let none = WindowsModifiers::default();
+
+        // Plain Ctrl+Up, Alt+Up, and extra-modifier chords stay forwarded.
+        for modifiers in [
+            ctrl_only,
+            WindowsModifiers {
+                alt: true,
+                ..Default::default()
+            },
+            WindowsModifiers {
+                shift: true,
+                ..ctrl_alt
+            },
+            WindowsModifiers {
+                windows: true,
+                ..ctrl_alt
+            },
+        ] {
+            assert_eq!(
+                shortcut.handle(Some(UP_ARROW), modifiers, true, false),
+                ShortcutAction::Forward
+            );
+        }
+
+        // Ctrl+Alt+Up triggers once; repeat, Up release, and trailing modifier releases are swallowed.
+        assert_eq!(
+            shortcut.handle(Some(UP_ARROW), ctrl_alt, true, false),
+            ShortcutAction::TriggerMissionControl
+        );
+        assert_eq!(
+            shortcut.handle(Some(UP_ARROW), ctrl_alt, true, true),
+            ShortcutAction::Swallow
+        );
+        assert_eq!(
+            shortcut.handle(Some(UP_ARROW), ctrl_alt, false, false),
+            ShortcutAction::Swallow
+        );
+        assert_eq!(
+            shortcut.handle(None, ctrl_only, false, false),
+            ShortcutAction::Swallow
+        );
+        assert_eq!(
+            shortcut.handle(None, none, false, false),
+            ShortcutAction::Swallow
+        );
+        // Once released, normal modifier releases forward again.
+        assert_eq!(
+            shortcut.handle(None, none, false, false),
+            ShortcutAction::Forward
+        );
+
+        // Releasing a modifier before Up still swallows Up's repeat and release, then clears on next key.
+        assert_eq!(
+            shortcut.handle(Some(UP_ARROW), ctrl_alt, true, false),
+            ShortcutAction::TriggerMissionControl
+        );
+        assert_eq!(
+            shortcut.handle(None, ctrl_only, false, false),
+            ShortcutAction::Swallow
+        );
+        assert_eq!(
+            shortcut.handle(Some(UP_ARROW), ctrl_only, true, true),
+            ShortcutAction::Swallow
+        );
+        assert_eq!(
+            shortcut.handle(Some(UP_ARROW), ctrl_only, false, false),
+            ShortcutAction::Swallow
+        );
+        assert_eq!(
+            shortcut.handle(Some(0xff1b), none, true, false),
+            ShortcutAction::Forward
+        );
     }
 }

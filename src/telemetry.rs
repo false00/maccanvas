@@ -4,7 +4,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -16,6 +16,8 @@ pub struct Counters {
     pub sent: AtomicU64,
     pub encoding: AtomicI32,
     pub decoder: AtomicI32,
+    /// Non-zero when Adaptive HEVC lowered its bitrate ceiling after UDP burst loss.
+    pub adapted_bitrate_bps: AtomicU32,
     /// The GPU decoding High Performance video, when one is.
     pub decoder_adapter: Mutex<String>,
 }

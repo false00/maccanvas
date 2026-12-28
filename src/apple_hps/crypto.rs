@@ -34,6 +34,17 @@ impl Records {
         out
     }
 
+    pub fn vendor_keysym(&self, keysym: u32) -> Zeroizing<Vec<u8>> {
+        let mut block = Zeroizing::new([0; 16]);
+        block[0] = 0xff;
+        block[1] = 1;
+        block[2..6].copy_from_slice(&keysym.to_be_bytes());
+        aes::Aes128::new((&*self.key).into()).encrypt_block((&mut *block).into());
+        let mut out = Zeroizing::new(vec![0x10, 0]);
+        out.extend_from_slice(&*block);
+        out
+    }
+
     pub fn new(wrap: &[u8; 16], rekey: &[u8]) -> Result<Self> {
         if rekey.len() != 36 {
             return Err(failed("invalid control rekey length"));
@@ -340,6 +351,7 @@ impl Srtp {
 pub(super) struct Srtcp {
     keys: Keys,
     index: u32,
+    replay: Replay,
 }
 
 pub(super) struct SrtpSender {
@@ -393,6 +405,7 @@ impl Srtcp {
         Self {
             keys: Keys::new(blob, 3),
             index: 0,
+            replay: Replay::default(),
         }
     }
 
@@ -411,6 +424,28 @@ impl Srtcp {
         let tag = self.keys.tag(&out, None);
         out.extend_from_slice(&tag[..10]);
         Ok(out)
+    }
+
+    pub fn unprotect(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        if data.len() < 22 || data[0] >> 6 != 2 || !(192..=223).contains(&data[1]) {
+            return None;
+        }
+        let auth_end = data.len() - 10;
+        if !bool::from(self.keys.tag(&data[..auth_end], None)[..10].ct_eq(&data[auth_end..])) {
+            return None;
+        }
+        let body_end = auth_end - 4;
+        let word = u32::from_be_bytes(data[body_end..auth_end].try_into().ok()?);
+        let index = word & 0x7fff_ffff;
+        if !self.replay.accept(u64::from(index)) {
+            return None;
+        }
+        let mut out = data[..body_end].to_vec();
+        if word & 0x8000_0000 != 0 {
+            let ssrc = u32::from_be_bytes(out[4..8].try_into().ok()?);
+            self.keys.crypt(&mut out[8..], ssrc, u64::from(index));
+        }
+        Some(out)
     }
 }
 
@@ -474,13 +509,28 @@ mod tests {
             report.extend_from_slice(&value.to_be_bytes());
         }
         let mut feedback = Srtcp::new(&blob);
+        let first = feedback.protect(&report).unwrap();
         assert_eq!(
-            hex(&feedback.protect(&report).unwrap()),
+            hex(&first),
             "81c90007000000097be70f45aaf3e99d678710634668ab4caacbd5ebd74f89b180000000e941f8bec2ad94141187"
         );
+        let second = feedback.protect(&report).unwrap();
         assert_eq!(
-            hex(&feedback.protect(&report).unwrap()),
+            hex(&second),
             "81c9000700000009a5b04caf4da30d7f9680c2c2374def3687b0ca148af1f82780000001ff1e794c6b17fc263066"
+        );
+        let mut receiver = Srtcp::new(&blob);
+        assert_eq!(
+            receiver.unprotect(&first).as_deref(),
+            Some(report.as_slice())
+        );
+        assert_eq!(receiver.unprotect(&first), None);
+        let mut tampered = second.clone();
+        tampered[12] ^= 1;
+        assert_eq!(receiver.unprotect(&tampered), None);
+        assert_eq!(
+            receiver.unprotect(&second).as_deref(),
+            Some(report.as_slice())
         );
     }
 

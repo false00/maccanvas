@@ -123,6 +123,8 @@ pub struct Settings {
     pub windows_word_editing: bool,
     #[serde(default = "default_scroll_speed")]
     pub scroll_speed_percent: u16,
+    #[serde(default)]
+    pub reverse_scroll: bool,
     #[serde(default, rename = "hello_for_all_connections", skip_serializing)]
     pub legacy_hello_for_all: Option<bool>,
     #[serde(default, rename = "dark_theme", skip_serializing)]
@@ -164,6 +166,7 @@ impl Default for Settings {
             ctrl_as_command: true,
             windows_word_editing: true,
             scroll_speed_percent: DEFAULT_SCROLL_SPEED,
+            reverse_scroll: false,
             legacy_hello_for_all: None,
             legacy_dark_theme: None,
             sidebar_open: true,
@@ -385,9 +388,14 @@ mod tests {
         let mut settings: Settings =
             serde_json::from_str(r#"{"version":1,"profiles":[],"ctrl_as_command":true}"#).unwrap();
         assert_eq!(settings.scroll_speed_percent, 100);
+        assert!(!settings.reverse_scroll);
         assert!(settings.windows_word_editing);
         assert!(!settings.fit_smaller_desktops);
         assert!(!settings.confine_pointer);
+        settings.reverse_scroll = true;
+        let restored: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(restored.reverse_scroll);
         for (percent, valid) in [(1, true), (37, true), (500, true), (0, false), (501, false)] {
             settings.scroll_speed_percent = percent;
             assert_eq!(settings.validate().is_ok(), valid, "{percent}%");

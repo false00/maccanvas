@@ -68,7 +68,10 @@ export component Button inherits Rectangle {
         animate opacity { duration: GlassTheme.motion ? 130ms : 0ms; easing: ease-out; }
     }
     content := HorizontalLayout {
-        alignment: center; padding-left: 13px; padding-right: 13px; spacing: 7px;
+        alignment: center;
+        padding-left: root.text == "" ? 9px : 13px;
+        padding-right: root.text == "" ? 9px : 13px;
+        spacing: 7px;
         if root.icon.width > 0 : Image {
             source: root.icon; width: 18px; height: 18px;
             y: (parent.height - self.height) / 2;

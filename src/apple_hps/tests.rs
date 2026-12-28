@@ -376,9 +376,11 @@ fn encrypted_apple_peer(
         let audio_key: [u8; 46] = offer[0x52..0x80].try_into().unwrap();
         let audio_length = usize::from(u16::from_be_bytes([offer[10], offer[11]]));
         let video_offset = 0x80 + audio_length;
+        let video_send_key: [u8; 46] = offer[video_offset..video_offset + 46].try_into().unwrap();
         let media_key: [u8; 46] = offer[video_offset + 46..video_offset + 92]
             .try_into()
             .unwrap();
+        let mut video_rtcp = super::crypto::Srtcp::new(&video_send_key);
         socket
             .write_all(&cipher.encrypt(&media_answer()).unwrap())
             .unwrap();
@@ -479,12 +481,15 @@ fn encrypted_apple_peer(
         assert_eq!(wheel, [10, 2, 10, 2, 10, 2, 34, 2, 34, 2]);
         assert!(precise.len() > 1, "a notch must glide: {precise:?}");
         video_socket.set_nonblocking(true).unwrap();
-        let mut keepalive = [0; 4];
+        let mut feedback = [0; 2048];
         loop {
-            match video_socket.recv_from(&mut keepalive) {
+            match video_socket.recv_from(&mut feedback) {
+                Ok((length, _)) if length > 1 => {
+                    assert!(video_rtcp.unprotect(&feedback[..length]).is_some());
+                }
                 Ok(_) => (),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(error) => panic!("Cannot drain startup video keepalives: {error}"),
+                Err(error) => panic!("Cannot drain startup video feedback: {error}"),
             }
         }
         video_socket.set_nonblocking(false).unwrap();
@@ -492,9 +497,12 @@ fn encrypted_apple_peer(
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         for _ in 0..2 {
-            let (length, sender) = video_socket.recv_from(&mut keepalive).unwrap();
+            let (length, sender) = video_socket.recv_from(&mut feedback).unwrap();
             assert_eq!(sender, std::net::SocketAddr::new(peer.ip(), port + 1));
-            assert_eq!(&keepalive[..length], &[0]);
+            let plain = video_rtcp
+                .unprotect(&feedback[..length])
+                .expect("video port must carry authenticated video RTCP");
+            assert!(matches!(plain[1], 200 | 201));
         }
         observed.send(()).unwrap();
         if display_change {
@@ -1107,4 +1115,53 @@ fn a_quiet_encoder_suspends_recovery_and_resuming_video_restarts_its_grace_perio
     let resumed = now + Duration::from_secs(3600);
     watchdog.packet(resumed);
     assert_eq!(watchdog.action(resumed), super::VideoAction::Wait);
+}
+
+#[test]
+fn burst_adaptation_steps_down_adaptive_streams_and_respects_manual_caps() {
+    let mut adaptive = super::BurstAdaptation::new(0);
+    // Local startup queue overflows never trigger VPN burst step-down.
+    for _ in 0..600 {
+        adaptive.packet();
+    }
+    adaptive.loss("HEVC packet window exceeded its limit");
+    adaptive.loss("HEVC packet window exceeded its limit");
+    assert!(!adaptive.saw_burst_loss());
+    assert_eq!(adaptive.next_startup_bitrate(Duration::from_secs(5)), None);
+
+    // Real in-transit packet/marker drops step down after the startup wait.
+    adaptive.loss("missing HEVC RTP marker or packets");
+    assert_eq!(adaptive.next_startup_bitrate(Duration::from_secs(5)), None);
+    adaptive.loss("missing HEVC RTP marker or packets");
+    assert!(adaptive.saw_burst_loss());
+    assert_eq!(adaptive.next_startup_bitrate(Duration::from_secs(3)), None);
+    assert_eq!(
+        adaptive.next_startup_bitrate(Duration::from_secs(4)),
+        Some(5_000_000)
+    );
+    assert_eq!(adaptive.advance(), Some(5_000_000));
+    // Advancing clears per-attempt counters so the next step requires fresh evidence.
+    assert_eq!(adaptive.next_startup_bitrate(Duration::from_secs(5)), None);
+
+    // Mid-session recovery steps down to 3 Mbps on renewed burst drops, then stops.
+    adaptive.decoded();
+    adaptive.loss("missing HEVC RTP marker or packets");
+    adaptive.loss("missing HEVC RTP marker or packets");
+    assert_eq!(adaptive.next_recovery_bitrate(), Some(3_000_000));
+    assert_eq!(adaptive.advance(), Some(3_000_000));
+    adaptive.loss("missing HEVC RTP marker or packets");
+    adaptive.loss("missing HEVC RTP marker or packets");
+    assert_eq!(adaptive.next_recovery_bitrate(), None);
+    assert_eq!(adaptive.advance(), None);
+
+    // Explicit manual bitrate caps are never overridden, while still recording burst loss for errors.
+    let mut manual = super::BurstAdaptation::new(15_000_000);
+    for _ in 0..600 {
+        manual.packet();
+    }
+    manual.loss("missing HEVC RTP marker or packets");
+    manual.loss("missing HEVC RTP marker or packets");
+    assert!(manual.saw_burst_loss());
+    assert_eq!(manual.next_startup_bitrate(Duration::from_secs(10)), None);
+    assert_eq!(manual.next_recovery_bitrate(), None);
 }

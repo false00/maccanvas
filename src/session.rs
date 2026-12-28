@@ -46,6 +46,10 @@ pub enum Event {
         credentials_saved: bool,
     },
     Warning(String),
+    Notice {
+        title: String,
+        detail: String,
+    },
     FileTransfer(String),
     RemoteFileDrag(Option<String>),
     Audio(crate::audio::Status),
@@ -829,6 +833,8 @@ fn write_loop(
                     && pressed != buttons
                 {
                     buttons = pressed;
+                    scroller.interrupt();
+                } else if matches!(command, Command::MissionControl) {
                     scroller.interrupt();
                 }
                 command.write(writer)?;

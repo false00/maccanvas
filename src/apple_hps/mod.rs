@@ -48,6 +48,81 @@ pub const COUNTER_ENCODING: i32 = -26_500;
 /// change settles before the decoder, then the session, is treated as faulty.
 const CANVAS_MISMATCH_GRACE: Duration = Duration::from_secs(3);
 
+/// Bitrate ceilings tried automatically (in Adaptive mode only) when authenticated HEVC packets
+/// arrive but large keyframe bursts are dropped in transit (common over WireGuard/VPN gateways
+/// using Linux's default ~208 KiB / ~175-packet UDP socket buffers).
+const BURST_LOSS_BITRATE_STEPS: [u32; 2] = [5_000_000, 3_000_000];
+const BURST_LOSS_ADAPT_WAIT: Duration = Duration::from_secs(4);
+const BURST_LOSS_MIN_PACKETS: u64 = 500;
+const BURST_LOSS_MIN_EVENTS: u64 = 2;
+const BURST_LOSS_MESSAGE: &str = "HEVC video packets are arriving, but large keyframe bursts are being dropped on the network (common over WireGuard/VPN gateways with small UDP buffers). Try a lower HEVC bitrate or Auto (lossless VNC) in Quality, or increase the VPN gateway's UDP buffer.";
+
+struct BurstAdaptation {
+    manual_bitrate: bool,
+    step: usize,
+    packets: u64,
+    losses: u64,
+    total_losses: u64,
+}
+
+impl BurstAdaptation {
+    fn new(manual_bitrate_bps: u32) -> Self {
+        Self {
+            manual_bitrate: manual_bitrate_bps != 0,
+            step: 0,
+            packets: 0,
+            losses: 0,
+            total_losses: 0,
+        }
+    }
+
+    fn packet(&mut self) {
+        self.packets = self.packets.saturating_add(1);
+    }
+
+    fn loss(&mut self, reason: &str) {
+        // Ignore local startup queue overflows; only count real in-transit packet/marker drops.
+        if reason == "missing HEVC RTP marker or packets" {
+            self.losses = self.losses.saturating_add(1);
+            self.total_losses = self.total_losses.saturating_add(1);
+        }
+    }
+
+    fn decoded(&mut self) {
+        self.losses = 0;
+    }
+
+    fn saw_burst_loss(&self) -> bool {
+        self.total_losses > 0
+    }
+
+    fn next_startup_bitrate(&self, elapsed: Duration) -> Option<u32> {
+        if self.manual_bitrate
+            || elapsed < BURST_LOSS_ADAPT_WAIT
+            || self.packets < BURST_LOSS_MIN_PACKETS
+            || self.losses < BURST_LOSS_MIN_EVENTS
+        {
+            return None;
+        }
+        BURST_LOSS_BITRATE_STEPS.get(self.step).copied()
+    }
+
+    fn next_recovery_bitrate(&self) -> Option<u32> {
+        if self.manual_bitrate || self.losses < BURST_LOSS_MIN_EVENTS {
+            return None;
+        }
+        BURST_LOSS_BITRATE_STEPS.get(self.step).copied()
+    }
+
+    fn advance(&mut self) -> Option<u32> {
+        let bitrate = BURST_LOSS_BITRATE_STEPS.get(self.step).copied()?;
+        self.step += 1;
+        self.packets = 0;
+        self.losses = 0;
+        Some(bitrate)
+    }
+}
+
 pub enum Frame {
     Software(Framebuffer),
     Gpu(Arc<crate::render::gpu::nvdec::Frame>),
@@ -159,10 +234,12 @@ pub struct Client {
     configuration: Zeroizing<Vec<u8>>,
     receiver: Srtp,
     feedback: Srtcp,
+    rtcp_receive: Srtcp,
     heartbeat: SrtpSender,
     decoder: native_hevc::Decoder,
     hardware: Option<crate::render::gpu::Decoder>,
     assembler: Assembler,
+    reception: rtp::ReceptionTracker,
     counters: Arc<Counters>,
     scope: Scope,
     scaled: Extent,
@@ -177,15 +254,19 @@ pub struct Client {
     selected: Option<u32>,
     highest: u64,
     need_keyframe: bool,
+    fir_seq: u8,
     last_feedback: Instant,
+    last_cursor_keepalive: Instant,
     last_fir: Instant,
     last_nack: Instant,
     last_frame: Instant,
     pacer: crate::render::Pacer<Frame>,
     watchdog: VideoWatchdog,
+    burst: BurstAdaptation,
     started: Instant,
     fps_ceiling: u16,
     hevc_bitrate_bps: u32,
+    effective_bitrate_bps: u32,
     last_recovery: Instant,
     decoded: u64,
     rejected: u64,
@@ -194,6 +275,11 @@ pub struct Client {
     video_started: Instant,
     last_stats: Instant,
     authenticated: u64,
+    retransmitted: u64,
+    rtcp_sr_received: u64,
+    nacks_sent: u64,
+    firs_sent: u64,
+    notice: Option<(String, String)>,
     nal_types: HashMap<u8, u64>,
 }
 
@@ -239,6 +325,10 @@ impl Client {
 
     pub(crate) fn take_remote_drag(&mut self) -> Option<Option<String>> {
         self.channel.files.drag_changed.take()
+    }
+
+    pub(crate) fn take_notice(&mut self) -> Option<(String, String)> {
+        self.notice.take()
     }
 
     pub fn open(
@@ -350,6 +440,7 @@ impl Client {
         )?;
         let receiver = Srtp::new(&offers.video_receive);
         let feedback = Srtcp::new(&offers.video_send);
+        let rtcp_receive = Srtcp::new(&offers.video_receive);
         let heartbeat = SrtpSender::new(&offers.audio_send, offers.audio_ssrc);
         let decoder = native_hevc::Decoder::new().map_err(failed)?;
         let mut hardware = None;
@@ -402,10 +493,12 @@ impl Client {
             configuration,
             receiver,
             feedback,
+            rtcp_receive,
             heartbeat,
             decoder,
             hardware,
             assembler: Assembler::new(),
+            reception: rtp::ReceptionTracker::default(),
             counters,
             scope,
             scaled,
@@ -420,15 +513,19 @@ impl Client {
             selected: None,
             highest: 0,
             need_keyframe: true,
+            fir_seq: 0,
             last_feedback: now - Duration::from_secs(1),
+            last_cursor_keepalive: now - Duration::from_secs(1),
             last_fir: now - Duration::from_secs(1),
             last_nack: now,
             last_frame: now,
             pacer: crate::render::Pacer::new(settings.max_fps.min(settings.encoding.fps_ceiling())),
             watchdog: VideoWatchdog::default(),
+            burst: BurstAdaptation::new(settings.hevc_bitrate_bps),
             started: now,
             fps_ceiling: if sixty_fps { 60 } else { 30 },
             hevc_bitrate_bps: settings.hevc_bitrate_bps,
+            effective_bitrate_bps: settings.hevc_bitrate_bps,
             last_recovery: now - Duration::from_secs(1),
             decoded: 0,
             rejected: 0,
@@ -437,6 +534,11 @@ impl Client {
             video_started: now,
             last_stats: now,
             authenticated: 0,
+            retransmitted: 0,
+            rtcp_sr_received: 0,
+            nacks_sent: 0,
+            firs_sent: 0,
+            notice: None,
             nal_types: HashMap::new(),
         };
         client.start_audio()?;
@@ -535,23 +637,43 @@ impl Client {
     }
 
     pub fn request_keyframe(&mut self) -> Result<()> {
+        self.send_keyframe_request(Duration::from_millis(300))
+    }
+
+    fn send_keyframe_request(&mut self, min_interval: Duration) -> Result<()> {
         let Some(ssrc) = self.selected else {
             return Ok(());
         };
-        if self.last_fir.elapsed() < Duration::from_millis(300) {
+        if self.last_fir.elapsed() < min_interval {
             return Ok(());
         }
-        let mut feedback = rtp::report(self.offers.video_ssrc, Some((ssrc, self.highest)));
+        let now = Instant::now();
+        let rr = self.reception.peek(ssrc, now);
+        let mut feedback = rtp::report(self.offers.video_ssrc, Some(rr));
+        feedback.extend_from_slice(&rtp::pli(self.offers.video_ssrc, ssrc));
+        feedback.extend_from_slice(&rtp::avpf_fir(self.offers.video_ssrc, ssrc, self.fir_seq));
         feedback.extend_from_slice(&rtp::fir(ssrc));
+        self.fir_seq = self.fir_seq.wrapping_add(1);
         let protected = self.feedback.protect(&feedback)?;
+        // Apple rtcp-muxes video RTCP (keyed with video_send) on the video UDP port.
         send_udp(
-            &self.control_socket,
-            self.control_peer,
+            &self.video_socket,
+            self.video_peer,
             &protected,
             &self.counters,
         )?;
-        self.last_fir = Instant::now();
+        self.firs_sent = self.firs_sent.saturating_add(1);
+        self.last_fir = now;
         Ok(())
+    }
+
+    fn incoming_rtcp(&mut self, data: &[u8], now: Instant) {
+        if let Some(plain) = self.rtcp_receive.unprotect(data) {
+            for (ssrc, ntp_mid32) in rtp::parse_sender_reports(&plain) {
+                self.reception.record_sr(ssrc, ntp_mid32, now);
+                self.rtcp_sr_received = self.rtcp_sr_received.saturating_add(1);
+            }
+        }
     }
 
     fn recovery(&mut self, reason: &str) -> Result<()> {
@@ -588,6 +710,7 @@ impl Client {
             return Ok(());
         };
         self.authenticated += 1;
+        self.burst.packet();
         if let Some(first) = packet.payload.first() {
             *self.nal_types.entry((first >> 1) & 63).or_default() += 1;
             let hevc_kind = (first >> 1) & 63;
@@ -604,11 +727,16 @@ impl Client {
         self.watchdog.packet(now);
         if let Some(selected) = self.selected {
             if packet.ssrc == selected {
+                if packet.index < self.highest {
+                    self.retransmitted = self.retransmitted.saturating_add(1);
+                }
                 self.highest = self.highest.max(packet.index);
+                self.reception.record_packet(packet.index);
                 self.assembler.push(packet, now)?;
             } else if self.last_frame.elapsed() > Duration::from_secs(2) {
                 self.selected = None;
                 self.highest = 0;
+                self.reception.reset_stream();
                 self.selection_at = now + Duration::from_millis(400);
                 self.candidates.clear();
                 self.counts.clear();
@@ -629,18 +757,27 @@ impl Client {
         Ok(())
     }
 
-    fn alternate_proposal(&mut self, now: Instant) -> Result<()> {
-        self.scope.critical("media.hevc.offer.renegotiated",Level::Info,json!({
-            "media.codec.requested":"hevc","media.codec.observed":"h264","media.proposal.bank":123,
-        }))?;
+    fn renegotiate(&mut self, alternate: bool, bitrate_bps: u32, now: Instant) -> Result<()> {
         self.audio.take();
-        self.offers = Offers::with_bank(true, self.converter.is_some(), self.hevc_bitrate_bps)?;
+        self.offers = Offers::with_bank(alternate, self.converter.is_some(), bitrate_bps)?;
         self.configuration = self.offers.configuration(self.fps_ceiling == 60)?;
         self.receiver = Srtp::new(&self.offers.video_receive);
         self.feedback = Srtcp::new(&self.offers.video_send);
+        self.rtcp_receive = Srtcp::new(&self.offers.video_receive);
         self.heartbeat = SrtpSender::new(&self.offers.audio_send, self.offers.audio_ssrc);
         self.decoder = native_hevc::Decoder::new().map_err(failed)?;
+        if let Some(hardware) = self.hardware.as_mut()
+            && let Err(error) = hardware.reset()
+        {
+            self.scope.event(
+                "media.hevc.hardware.fallback",
+                Level::Warn,
+                json!({"media.decoder":"libde265","error.message":error.to_string()}),
+            )?;
+            self.hardware = None;
+        }
         self.assembler.reset();
+        self.reception.reset_stream();
         self.selected = None;
         self.highest = 0;
         self.candidates.clear();
@@ -649,10 +786,44 @@ impl Client {
         self.selection_at = now + Duration::from_millis(400);
         self.need_keyframe = true;
         self.watchdog = VideoWatchdog::default();
-        self.alternate_bank = true;
+        self.alternate_bank = alternate;
+        self.effective_bitrate_bps = bitrate_bps;
         self.video_started = now;
         self.channel.send(&self.configuration)?;
         self.start_audio()
+    }
+
+    fn alternate_proposal(&mut self, now: Instant) -> Result<()> {
+        self.scope.critical("media.hevc.offer.renegotiated",Level::Info,json!({
+            "media.codec.requested":"hevc","media.codec.observed":"h264","media.proposal.bank":123,
+        }))?;
+        self.renegotiate(true, self.effective_bitrate_bps, now)
+    }
+
+    fn adapt_for_burst_loss(&mut self, phase: &str, now: Instant) -> Result<bool> {
+        let loss_events = self.burst.losses;
+        let Some(bitrate_bps) = self.burst.advance() else {
+            return Ok(false);
+        };
+        self.counters
+            .adapted_bitrate_bps
+            .store(bitrate_bps, Ordering::Relaxed);
+        self.scope.event(
+            "media.hevc.burst_loss.adapted",
+            Level::Warn,
+            json!({
+                "media.adaptation.phase": phase,
+                "media.bitrate.adapted_bps": bitrate_bps,
+                "media.rtp.loss_events": loss_events,
+            }),
+        )?;
+        let rate = crate::telemetry::rate(f64::from(bitrate_bps));
+        self.notice = Some((
+            format!("Lowered HEVC bitrate to {rate} because the network dropped large UDP bursts"),
+            "Common on WireGuard/VPN gateways using small default UDP buffers. For full adaptive quality over VPN, increase your VPN gateway's UDP buffer (net.core.rmem_default / wmem_default), or set a lower bitrate in Quality.".into(),
+        ));
+        self.renegotiate(self.alternate_bank, bitrate_bps, now)?;
+        Ok(true)
     }
 
     fn decode_video(&mut self, unit: &rtp::Unit) -> Result<Vec<Frame>> {
@@ -745,6 +916,9 @@ impl Client {
         if self.last_stats.elapsed() >= Duration::from_secs(stats_interval) {
             self.scope.event("media.hevc.status",Level::Info,json!({
                 "media.packets.authenticated":self.authenticated,"media.packets.ignored":self.rejected,
+                "media.rtp.retransmitted":self.retransmitted,
+                "media.rtcp.sr_received":self.rtcp_sr_received,
+                "media.rtcp.nacks_sent":self.nacks_sent,"media.rtcp.firs_sent":self.firs_sent,
                 "media.nal.packet_types":self.nal_types,"media.frames.decoded":self.decoded,
                 "media.pending.groups":self.assembler.pending(),"media.rtp.donl":self.assembler.donl(),"media.keyframe.required":self.need_keyframe,
                 "media.selected.ssrc":self.selected,"media.proposal.bank":if self.alternate_bank{123}else{100},
@@ -777,6 +951,7 @@ impl Client {
                         self.receiver.reset();
                         self.selected = None;
                         self.highest = 0;
+                        self.reception.reset_stream();
                         self.selection_at = now + Duration::from_millis(400);
                         self.candidates.clear();
                         self.counts.clear();
@@ -806,7 +981,11 @@ impl Client {
         }
         self.record_file_audit()?;
         while let Some(packet) = self.early.pop_front() {
-            self.media(&packet, now)?;
+            if packet.len() >= 2 && (192..=223).contains(&packet[1]) {
+                self.incoming_rtcp(&packet, now);
+            } else {
+                self.media(&packet, now)?;
+            }
         }
         let mut units = self.assembler.ready(now)?;
         let mut buffer = [0; 65_536];
@@ -819,7 +998,9 @@ impl Client {
                     self.counters
                         .received
                         .fetch_add(length as u64, Ordering::Relaxed);
-                    if length >= 2 && !(192..=223).contains(&buffer[1]) {
+                    if length >= 2 && (192..=223).contains(&buffer[1]) {
+                        self.incoming_rtcp(&buffer[..length], now);
+                    } else if length >= 2 {
                         self.media(&buffer[..length], now)?;
                     }
                 }
@@ -837,6 +1018,9 @@ impl Client {
                         self.counters
                             .received
                             .fetch_add(length as u64, Ordering::Relaxed);
+                        if length >= 2 && (192..=223).contains(&buffer[1]) {
+                            self.incoming_rtcp(&buffer[..length], now);
+                        }
                     }
                     Ok(_) => (),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -875,6 +1059,7 @@ impl Client {
                 }),
             )?;
             self.selected = Some(selected);
+            self.reception.reset_stream();
             let mut candidates: Vec<_> = self
                 .candidates
                 .drain(..)
@@ -883,23 +1068,26 @@ impl Client {
             candidates.sort_by_key(|packet| packet.index);
             for packet in candidates {
                 self.highest = self.highest.max(packet.index);
+                self.reception.record_packet(packet.index);
                 self.assembler.push(packet, now)?;
             }
             self.candidate_bytes = 0;
             self.request_keyframe()?;
         }
-        if self.last_feedback.elapsed() >= Duration::from_secs(1) {
-            send_udp(&self.video_socket, self.video_peer, &[0], &self.counters)?;
+        if self.last_cursor_keepalive.elapsed() >= Duration::from_secs(1) {
             self.channel.send(&[3, 1, 0, 0, 0, 0, 0, 1, 0, 1])?;
+            self.last_cursor_keepalive = now;
+        }
+        if self.last_feedback.elapsed() >= Duration::from_millis(500) {
             let mut report = rtp::sender_report(self.offers.video_ssrc)?;
             report.extend_from_slice(&rtp::report(
                 self.offers.video_ssrc,
-                self.selected.map(|ssrc| (ssrc, self.highest)),
+                self.selected.map(|ssrc| self.reception.snapshot(ssrc, now)),
             ));
             let protected = self.feedback.protect(&report)?;
             send_udp(
-                &self.control_socket,
-                self.control_peer,
+                &self.video_socket,
+                self.video_peer,
                 &protected,
                 &self.counters,
             )?;
@@ -915,23 +1103,27 @@ impl Client {
             self.last_feedback = now;
         }
         let missing = self.assembler.missing(now);
-        if !missing.is_empty() && self.last_nack.elapsed() > Duration::from_millis(20) {
+        if !missing.is_empty() && self.last_nack.elapsed() >= Duration::from_millis(25) {
             if let Some(selected) = self.selected {
-                let mut packet =
-                    rtp::report(self.offers.video_ssrc, Some((selected, self.highest)));
+                let mut packet = rtp::report(
+                    self.offers.video_ssrc,
+                    Some(self.reception.peek(selected, now)),
+                );
                 packet.extend_from_slice(&rtp::nack(self.offers.video_ssrc, selected, &missing));
                 let protected = self.feedback.protect(&packet)?;
                 send_udp(
-                    &self.control_socket,
-                    self.control_peer,
+                    &self.video_socket,
+                    self.video_peer,
                     &protected,
                     &self.counters,
                 )?;
+                self.nacks_sent = self.nacks_sent.saturating_add(1);
             }
             self.last_nack = now;
         }
         units.extend(self.assembler.ready(Instant::now())?);
         if let Some(loss) = self.assembler.take_loss() {
+            self.burst.loss(&loss.reason);
             self.scope.event(
                 "media.hevc.rtp.loss",
                 Level::Warn,
@@ -960,6 +1152,7 @@ impl Client {
                         self.decoded += 1;
                         self.last_frame = now;
                         self.watchdog.decoded();
+                        self.burst.decoded();
                         self.counters
                             .encoding
                             .store(COUNTER_ENCODING, Ordering::Relaxed);
@@ -991,24 +1184,44 @@ impl Client {
                 }
             }
         }
-        if self.need_keyframe {
-            self.request_keyframe()?;
+        if self.need_keyframe && self.assembler.pending() == 0 {
+            self.send_keyframe_request(Duration::from_millis(1000))?;
         }
-        if self.decoded == 0 && self.video_started.elapsed() > Duration::from_secs(20) {
-            return Err(Error::ConnectionLost(
-                "no decodable HEVC video arrived. Check UDP ports 5900/5901, the Mac's High Performance support, and its active desktop.".into(),
-            ));
+        if self.decoded == 0 {
+            if self
+                .burst
+                .next_startup_bitrate(now.saturating_duration_since(self.video_started))
+                .is_some()
+            {
+                self.adapt_for_burst_loss("startup", now)?;
+            } else if self.video_started.elapsed() > Duration::from_secs(20)
+                || self.started.elapsed() > Duration::from_secs(28)
+            {
+                return Err(Error::ConnectionLost(
+                    if self.authenticated > 0 && self.burst.saw_burst_loss() {
+                        BURST_LOSS_MESSAGE.into()
+                    } else {
+                        "no decodable HEVC video arrived. Check UDP ports 5900/5901, the Mac's High Performance support, and its active desktop.".into()
+                    },
+                ));
+            }
         }
         if self.decoded != 0 {
             match self.watchdog.action(now) {
                 VideoAction::Wait => (),
                 VideoAction::Recover => {
-                    self.recovery("HEVC video is arriving without a complete picture")?;
+                    if self.burst.next_recovery_bitrate().is_some() {
+                        self.adapt_for_burst_loss("recovery", now)?;
+                    } else {
+                        self.recovery("HEVC video is arriving without a complete picture")?;
+                    }
                 }
                 VideoAction::Reconnect => {
-                    return Err(Error::ConnectionLost(
-                        "HEVC video could not recover a complete picture".into(),
-                    ));
+                    return Err(Error::ConnectionLost(if self.burst.saw_burst_loss() {
+                        BURST_LOSS_MESSAGE.into()
+                    } else {
+                        "HEVC video could not recover a complete picture".into()
+                    }));
                 }
             }
         }

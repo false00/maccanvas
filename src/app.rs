@@ -93,6 +93,7 @@ struct State {
     scroll_scale: input::ScrollScale,
     keys: HashMap<String, u32>,
     modifiers: [bool; 4],
+    mission_control_shortcut: input::MissionControlShortcut,
     monitor: Monitor,
     frame_number: u64,
     last_displayed_frame: u64,
@@ -123,6 +124,7 @@ impl State {
             "input.confine_pointer":self.settings.confine_pointer,
             "ui.fit_smaller_desktops":self.settings.fit_smaller_desktops,
             "input.scroll_speed_percent":self.settings.scroll_speed_percent,
+            "input.reverse_scroll":self.settings.reverse_scroll,
             "rfb.streaming":self.settings.streaming,
             "audio.playback":self.settings.audio,
         }))
@@ -148,6 +150,11 @@ impl State {
     }
 
     fn release(&mut self) -> Result<()> {
+        self.mission_control_shortcut.reset();
+        self.release_remote()
+    }
+
+    fn release_remote(&mut self) -> Result<()> {
         self.pending_pointer = None;
         self.remote_drag_name = None;
         let keys: Vec<_> = self.keys.drain().map(|(_, value)| value).collect();
@@ -350,9 +357,18 @@ fn preferences(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     state.settings.windows_word_editing = app.get_word_editing();
     state.settings.confine_pointer = app.get_confine_pointer();
     state.settings.fit_smaller_desktops = app.get_fit_smaller_desktops();
+    state.settings.reverse_scroll = app.get_reverse_scroll();
     state.settings.sidebar_open = app.get_sidebar_open();
     state.settings.show_fps = app.get_show_fps();
     state.persist()
+}
+
+fn open_mission_control(app: &App, state: &mut State) -> Result<()> {
+    state.flush_pointer()?;
+    state.release()?;
+    state.send(Command::MissionControl)?;
+    app.invoke_focus_canvas();
+    Ok(())
 }
 
 fn over_fullscreen_reveal_area(window: &slint::Window, position: PhysicalPosition<f64>) -> bool {
@@ -453,6 +469,7 @@ fn describe_stream(
     encoding: i32,
     decoder: i32,
     adapter: &str,
+    adapted_bitrate_bps: u32,
     settings: StreamSettings,
 ) -> Option<(String, String)> {
     let fps = settings.max_fps.min(settings.encoding.fps_ceiling());
@@ -469,11 +486,22 @@ fn describe_stream(
                 DecoderGpu::Integrated => "your integrated GPU, as chosen in Quality",
                 DecoderGpu::Dedicated => "your dedicated GPU, as chosen in Quality",
             };
+            let (rate_tag, rate_note) = if adapted_bitrate_bps != 0 {
+                let rate = telemetry::rate(f64::from(adapted_bitrate_bps));
+                (
+                    format!(" ({rate})"),
+                    format!(
+                        " Bitrate was automatically lowered to {rate} because the network dropped large UDP bursts (common over WireGuard/VPN gateways with small UDP buffers)."
+                    ),
+                )
+            } else {
+                (String::new(), String::new())
+            };
             match decoder {
                 1 | 2 => (
-                    format!("HEVC video up to {fps} FPS, decoded by {gpu}"),
+                    format!("HEVC video up to {fps} FPS{rate_tag}, decoded by {gpu}"),
                     format!(
-                        "{video} It is decoded by {gpu}, {choice}, {}.",
+                        "{video} It is decoded by {gpu}, {choice}, {}.{rate_note}",
                         if decoder == 1 {
                             "with NVIDIA NVDEC"
                         } else {
@@ -482,9 +510,9 @@ fn describe_stream(
                     ),
                 ),
                 _ => (
-                    format!("HEVC video up to {fps} FPS, decoded in software"),
+                    format!("HEVC video up to {fps} FPS{rate_tag}, decoded in software"),
                     format!(
-                        "{video} It is decoded in software on the processor, because no GPU decoder is available for it."
+                        "{video} It is decoded in software on the processor, because no GPU decoder is available for it.{rate_note}"
                     ),
                 ),
             }
@@ -785,6 +813,8 @@ fn close_stream(app: &App, state: &Rc<RefCell<State>>) -> Result<()> {
     app.set_frame_image(slint::Image::default());
     app.set_active_encoding("Waiting for the first picture".into());
     app.set_encoding_details("".into());
+    app.set_notice_title("".into());
+    app.set_notice_text("".into());
     app.set_status("Disconnected".into());
     app.set_desktop_description("".into());
     app.set_desktop_details("".into());
@@ -881,6 +911,8 @@ fn start_connection(
     state.connection_credentials = Some(reconnect_credentials);
     state.session = Some(session);
     app.set_error_text("".into());
+    app.set_notice_title("".into());
+    app.set_notice_text("".into());
     app.set_connecting(true);
     app.set_status("Verifying and connecting...".into());
     Ok(())
@@ -1632,6 +1664,7 @@ pub fn run(
     app.set_confine_pointer(settings.confine_pointer);
     app.set_fit_smaller_desktops(settings.fit_smaller_desktops);
     app.set_scroll_speed(f32::from(settings.scroll_speed_percent));
+    app.set_reverse_scroll(settings.reverse_scroll);
     app.set_sidebar_open(settings.sidebar_open || settings.profiles.is_empty());
     app.set_show_fps(settings.show_fps);
     app.set_clipboard_shared(settings.clipboard_for(settings.streaming.encoding.is_hevc()));
@@ -1715,6 +1748,7 @@ pub fn run(
         scroll_scale: input::ScrollScale::system()?,
         keys: HashMap::new(),
         modifiers: [false; 4],
+        mission_control_shortcut: input::MissionControlShortcut::default(),
         monitor: Monitor::new(Instant::now()),
         frame_number: 0,
         last_displayed_frame: 0,
@@ -2330,6 +2364,18 @@ pub fn run(
         }
     });
     let weak = app.as_weak();
+    let mission_control_state = state.clone();
+    app.on_mission_control(move || {
+        let Some(app) = weak.upgrade() else { return };
+        if !app.get_connected() || app.get_modal_open() {
+            return;
+        }
+        let mut state = mission_control_state.borrow_mut();
+        if let Err(error) = open_mission_control(&app, &mut state) {
+            notify(&app, error);
+        }
+    });
+    let weak = app.as_weak();
     let fullscreen_state = state.clone();
     app.on_fullscreen_requested(move || {
         if let Some(app) = weak.upgrade() {
@@ -2443,6 +2489,7 @@ pub fn run(
             let input = state
                 .scroll_scale
                 .with_speed(state.settings.scroll_speed_percent)
+                .with_reverse(state.settings.reverse_scroll)
                 .input(x, y, state.buttons, event.delta_x, event.delta_y)?;
             state.send(Command::Wheel(input))
         })();
@@ -2461,6 +2508,28 @@ pub fn run(
         }
         let result = (|| -> Result<()> {
             let mut state = key_state.borrow_mut();
+            let symbol = keysym(event.text.as_str());
+            let windows_modifiers = input::WindowsModifiers {
+                shift: event.modifiers.shift,
+                control: event.modifiers.control,
+                alt: event.modifiers.alt,
+                windows: event.modifiers.meta,
+            };
+            match state.mission_control_shortcut.handle(
+                symbol,
+                windows_modifiers,
+                down,
+                event.repeat,
+            ) {
+                input::ShortcutAction::TriggerMissionControl => {
+                    state.flush_pointer()?;
+                    state.release_remote()?;
+                    state.send(Command::MissionControl)?;
+                    return Ok(());
+                }
+                input::ShortcutAction::Swallow => return Ok(()),
+                input::ShortcutAction::Forward => (),
+            }
             state.flush_pointer()?;
             if down
                 && app.get_clipboard_shared()
@@ -2478,7 +2547,6 @@ pub fn run(
                     _ => (),
                 }
             }
-            let symbol = keysym(event.text.as_str());
             // A word key keeps Option while it is held, so its auto-repeat and release match.
             let word_key = if down {
                 symbol.is_some_and(input::word_edit_key)
@@ -2486,12 +2554,7 @@ pub fn run(
                 state.keys.values().copied().any(input::word_edit_key)
             };
             let modifiers = input::mac_modifiers(
-                input::WindowsModifiers {
-                    shift: event.modifiers.shift,
-                    control: event.modifiers.control,
-                    alt: event.modifiers.alt,
-                    windows: event.modifiers.meta,
-                },
+                windows_modifiers,
                 app.get_ctrl_as_command(),
                 app.get_word_editing(),
                 word_key,
@@ -2698,6 +2761,16 @@ pub fn run(
                         }
                     }
                     Event::Warning(message) => notify(&app, message),
+                    Event::Notice { title, detail } => {
+                        app.set_notice_title(title.into());
+                        app.set_notice_text(detail.into());
+                        if app.get_connecting() {
+                            app.set_status(
+                                "Network dropped large UDP bursts; lowering HEVC bitrate to connect..."
+                                    .into(),
+                            );
+                        }
+                    }
                     Event::FileTransfer(message) => app.set_status(message.into()),
                     Event::RemoteFileDrag(name) => {
                         let mut state = timer_state.borrow_mut();
@@ -2823,6 +2896,7 @@ pub fn run(
                         counters.encoding.load(Ordering::Relaxed),
                         counters.decoder.load(Ordering::Relaxed),
                         &adapter,
+                        counters.adapted_bitrate_bps.load(Ordering::Relaxed),
                         state.settings.streaming,
                     ) {
                         app.set_active_encoding(summary.into());
@@ -3128,6 +3202,8 @@ mod tests {
         window.set_size(PhysicalSize::new(1280, 720));
         app.set_motion_enabled(true);
         app.set_connected(true);
+        app.set_notice_title("Lowered HEVC bitrate to 5.00 Mbps".into());
+        app.set_notice_text("Network dropped large UDP bursts.".into());
         let video = Rgb8Pixel::new(50, 100, 150);
         let mut frame = SharedPixelBuffer::new(2, 2);
         frame.make_mut_slice().fill(video);
@@ -3261,6 +3337,9 @@ mod tests {
         let exit_requests = Rc::new(Cell::new(0));
         let requests = exit_requests.clone();
         app.on_fullscreen_requested(move || requests.set(requests.get() + 1));
+        let mission_controls = Rc::new(Cell::new(0));
+        let counter = mission_controls.clone();
+        app.on_mission_control(move || counter.set(counter.get() + 1));
 
         // The top pixel row from the center outward, where the ripple meets the camera edge.
         let overlays = |controls| {
@@ -3384,6 +3463,28 @@ mod tests {
         overlays(false);
         advance(180);
         overlays(true);
+        // Hovering Mission Control keeps the full-screen HUD open; clicking it opens Mission
+        // Control and hides the HUD immediately so the Mac's top Spaces bar stays clear.
+        let mission_control = LogicalPosition::new(866.0, 32.0);
+        move_to(mission_control);
+        overlays(true);
+        advance(3000);
+        assert_eq!(
+            reach(&overlays(true)),
+            0,
+            "no ripple while on Mission Control"
+        );
+        click(mission_control);
+        assert_eq!(mission_controls.get(), 1);
+        advance(180);
+        overlays(false);
+
+        move_to(reveal);
+        overlays(false);
+        advance(250);
+        overlays(false);
+        advance(180);
+        overlays(true);
         move_to(exit);
         click(exit);
         assert_eq!((remote_presses.get(), exit_requests.get()), (3, 1));
@@ -3422,6 +3523,9 @@ mod tests {
         let full_screens = Rc::new(Cell::new(0));
         let counter = full_screens.clone();
         app.on_fullscreen_requested(move || counter.set(counter.get() + 1));
+        let mission_controls = Rc::new(Cell::new(0));
+        let counter = mission_controls.clone();
+        app.on_mission_control(move || counter.set(counter.get() + 1));
         let click = |x| {
             let position = LogicalPosition::new(x, 46.0);
             let button = PointerEventButton::Left;
@@ -3439,11 +3543,17 @@ mod tests {
                 renderer.render(&mut pixels, 820);
             });
             // At the minimum width, the toolbar's right end must still be Disconnect, with
-            // Full screen (which has a tooltip) just before it.
+            // Full screen, Refresh, and Mission Control (each with a tooltip) just before it.
             click(780.0);
             assert_eq!(disconnects.get(), round + 1, "Disconnect, hevc: {hevc}");
-            click(674.0);
+            click(678.0);
             assert_eq!(full_screens.get(), round + 1, "Full screen, hevc: {hevc}");
+            click(590.0);
+            assert_eq!(
+                mission_controls.get(),
+                round + 1,
+                "Mission Control, hevc: {hevc}"
+            );
         }
     }
 
@@ -3474,20 +3584,27 @@ mod tests {
         let hevc = maccanvas::apple_hps::COUNTER_ENCODING;
         let settings = StreamSettings::default();
         let (summary, details) =
-            describe_stream(hevc, 2, "Intel(R) UHD Graphics", settings).unwrap();
+            describe_stream(hevc, 2, "Intel(R) UHD Graphics", 0, settings).unwrap();
         assert_eq!(
             summary,
             "HEVC video up to 60 FPS, decoded by Intel(R) UHD Graphics"
         );
         assert!(details.contains("the GPU Windows chooses") && details.contains("Direct3D 11"));
+        let (adapted_summary, adapted_details) =
+            describe_stream(hevc, 2, "Intel(R) UHD Graphics", 5_000_000, settings).unwrap();
+        assert_eq!(
+            adapted_summary,
+            "HEVC video up to 60 FPS (5.00 Mbps), decoded by Intel(R) UHD Graphics"
+        );
+        assert!(adapted_details.contains("WireGuard/VPN") && adapted_details.contains("5.00 Mbps"));
         let dedicated = StreamSettings {
             decoder_gpu: DecoderGpu::Dedicated,
             ..settings
         };
-        let nvidia = describe_stream(hevc, 1, "NVIDIA", dedicated).unwrap().1;
+        let nvidia = describe_stream(hevc, 1, "NVIDIA", 0, dedicated).unwrap().1;
         assert!(nvidia.contains("dedicated GPU") && nvidia.contains("NVDEC"));
         assert_eq!(
-            describe_stream(hevc, 0, "", settings).unwrap().0,
+            describe_stream(hevc, 0, "", 0, settings).unwrap().0,
             "HEVC video up to 60 FPS, decoded in software"
         );
         let vnc = StreamSettings {
@@ -3496,15 +3613,15 @@ mod tests {
             ..settings
         };
         assert_eq!(
-            describe_stream(16, 0, "", vnc).unwrap().0,
+            describe_stream(16, 0, "", 0, vnc).unwrap().0,
             "Standard VNC, ZRLE compression, up to 30 updates/s"
         );
         assert!(
-            describe_stream(1, 0, "", vnc).is_none(),
+            describe_stream(1, 0, "", 0, vnc).is_none(),
             "CopyRect keeps the current wording"
         );
         assert_eq!(
-            describe_stream(i32::MIN, 0, "", settings).unwrap().0,
+            describe_stream(i32::MIN, 0, "", 0, settings).unwrap().0,
             "Waiting for the first picture"
         );
         assert_eq!(
