@@ -128,6 +128,81 @@ component FullscreenRevealHint inherits Rectangle {
     RippleSplash { center-x: root.width / 2; progress: clamp(root.elapsed / 260ms, 0, 1); }
 }
 
+// Matches the full-screen stats pill and follows Windows light/dark theme.
+component FullscreenHudButton inherits Rectangle {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> enabled: true;
+    out property <bool> interacting: pointer.has-hover || root.pressed || keyboard.has-focus;
+    callback clicked();
+    property <bool> key-down: false;
+    property <bool> pressed: pointer.pressed || key-down;
+    changed enabled => { if !root.enabled { root.key-down = false; } }
+    min-width: max(32px, content.min-width);
+    preferred-width: max(32px, content.preferred-width);
+    height: 32px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    forward-focus: keyboard;
+    border-radius: 8px;
+    clip: true;
+    background: !root.enabled ? transparent : (root.pressed ? (GlassTheme.dark ? #ffffff2c : #0000001c) : (pointer.has-hover ? (GlassTheme.dark ? #ffffff18 : #0000000f) : transparent));
+    animate background { duration: GlassTheme.motion ? 130ms : 0ms; easing: ease-out; }
+    opacity: root.enabled ? 1 : 0.4;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    content := HorizontalLayout {
+        alignment: center;
+        padding-left: root.text == "" ? 8px : 12px;
+        padding-right: root.text == "" ? 8px : 12px;
+        spacing: 7px;
+        if root.icon.width > 0 : Image {
+            source: root.icon; width: 17px; height: 17px;
+            y: (parent.height - self.height) / 2;
+            colorize: GlassTheme.ink; accessible-role: none;
+        }
+        if root.text != "" : Text {
+            text: root.text; color: GlassTheme.ink;
+            font-size: 13px; font-weight: 500;
+            horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+        }
+    }
+    pointer := TouchArea {
+        enabled: root.enabled; mouse-cursor: MouseCursor.pointer;
+        clicked => { keyboard.focus(); if root.enabled { root.clicked(); } }
+    }
+    keyboard := FocusScope {
+        x: 0px; width: 0px;
+        focus-on-click: root.enabled;
+        focus-on-tab-navigation: root.enabled;
+        key-pressed(event) => {
+            if !root.enabled { return reject; }
+            if event.text == Key.Space { root.key-down = true; return accept; }
+            if event.text == Key.Return {
+                if !event.repeat && root.enabled { root.clicked(); }
+                return accept;
+            }
+            return reject;
+        }
+        key-released(event) => {
+            if !root.enabled { root.key-down = false; return reject; }
+            if event.text == Key.Space {
+                if root.key-down && root.enabled { root.key-down = false; root.clicked(); }
+                return accept;
+            }
+            return reject;
+        }
+        changed has-focus => { if !self.has-focus { root.key-down = false; } }
+    }
+    if keyboard.has-focus && root.enabled : Rectangle {
+        x: 1px; y: 1px; width: root.width - 2px; height: root.height - 2px;
+        border-radius: root.border-radius - 1px; background: transparent;
+        border-width: 2px; border-color: GlassTheme.accent;
+    }
+}
+
 export component App inherits Window {
     title: "MacCanvas";
     icon: @image-url("../assets/logo.svg");
@@ -153,6 +228,7 @@ export component App inherits Window {
     in-out property <bool> confine-pointer: false;
     in-out property <bool> fit-smaller-desktops: false;
     in-out property <float> scroll-speed: 100;
+    in-out property <bool> reverse-scroll: false;
     in property <bool> dark-theme: false;
     in property <bool> motion-enabled: true;
     in property <bool> glass-enabled: true;
@@ -173,11 +249,11 @@ export component App inherits Window {
     // Below these widths the labelled toolbar buttons would push Disconnect off the window. Set
     // from change handlers: a binding would loop through the window's own layout size.
     private property <bool> compact-toolbar;
-    private property <length> compact-toolbar-below: root.hevc-active ? 1000px : 1100px;
+    private property <length> compact-toolbar-below: root.hevc-active ? 1060px : 1160px;
     in property <bool> fullscreen-reveal-hovered: false;
     private property <bool> fullscreen-controls-hidden: false;
     private property <bool> fullscreen-controls-visible: root.immersive && !root.fullscreen-controls-hidden;
-    private property <bool> fullscreen-hide-pending: root.fullscreen-controls-visible && !root.fullscreen-reveal-hovered && !exit-fullscreen.interacting;
+    private property <bool> fullscreen-hide-pending: root.fullscreen-controls-visible && !root.fullscreen-reveal-hovered && !mission-control-fs.interacting && !exit-fullscreen.interacting;
     private property <duration> fullscreen-hint-started-at: 0ms;
     // The controls slide up off the screen rather than vanishing.
     private property <length> fullscreen-controls-offset: root.fullscreen-controls-visible ? 0px : -64px;
@@ -241,6 +317,8 @@ export component App inherits Window {
     in property <float> update-progress;
     in property <string> status: "Ready to connect";
     in-out property <string> error-text;
+    in-out property <string> notice-title;
+    in-out property <string> notice-text;
     in property <string> desktop-description;
     in property <string> desktop-details;
     in property <image> frame-image;
@@ -307,6 +385,7 @@ export component App inherits Window {
     callback audio-retry();
     callback reset-streaming();
     callback refresh-desktop();
+    callback mission-control();
     callback fullscreen-requested();
     callback canvas-resized();
     callback video-frame-ready();
@@ -403,7 +482,7 @@ export component App inherits Window {
             radius: 20px;
             HorizontalLayout {
                 padding-left: 14px; padding-right: 14px;
-                padding-top: 14px; padding-bottom: 14px; spacing: 10px;
+                padding-top: 14px; padding-bottom: 14px; spacing: root.compact-toolbar ? 8px : 10px;
                 Button {
                     accessible-label: "Toggle connections sidebar";
                     icon: @image-url("../assets/sidebar.svg"); quiet: !root.sidebar-open;
@@ -458,6 +537,11 @@ export component App inherits Window {
                     icon: @image-url("../assets/info.svg"); accessible-label: "About MacCanvas"; quiet: true;
                     clicked => { root.about-open = true; root.release-input(); }
                     Tooltip { text: @markdown("About"); }
+                }
+                Button {
+                    accessible-label: "Mission Control"; icon: @image-url("../assets/mission-control.svg"); quiet: true; enabled: root.connected;
+                    clicked => { root.mission-control(); }
+                    Tooltip { text: @markdown("Mission Control (Ctrl+Alt+↑)"); }
                 }
                 Button {
                     accessible-label: "Refresh"; icon: @image-url("../assets/refresh.svg"); quiet: true; enabled: root.connected;
@@ -655,29 +739,37 @@ export component App inherits Window {
                                 }
                             }
                             VerticalLayout {
-                                spacing: 2px;
-                                HorizontalLayout {
-                                    VerticalLayout { alignment: center; Caption { text: "Mac scroll speed"; horizontal-stretch: 1; } }
-                                    Button {
-                                        text: "Reset"; quiet: true; accessible-label: "Reset Mac scroll speed to 100%";
-                                        enabled: round(root.scroll-speed) != 100;
-                                        clicked => { root.set-scroll-speed(100); scroll-speed-input.text = round(root.scroll-speed); }
+                                spacing: 8px;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        VerticalLayout { alignment: center; Caption { text: "Mac scroll speed"; horizontal-stretch: 1; } }
+                                        Button {
+                                            text: "Reset"; quiet: true; accessible-label: "Reset Mac scroll speed to 100%";
+                                            enabled: round(root.scroll-speed) != 100;
+                                            clicked => { root.set-scroll-speed(100); scroll-speed-input.text = round(root.scroll-speed); }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Slider {
+                                            accessible-label: "Mac scroll speed"; minimum: 1; maximum: 500; step: 1; value <=> root.scroll-speed;
+                                            changed => { scroll-speed-input.text = round(root.scroll-speed); root.scroll-speed-changed(); }
+                                        }
+                                        scroll-speed-input := LineEdit {
+                                            accessible-label: "Mac scroll speed percent"; width: 56px; input-type: InputType.number;
+                                            text: round(root.scroll-speed);
+                                            edited(value) => { if value.is-float() && value.to-float() >= 1 && value.to-float() <= 500 { root.set-scroll-speed(value.to-float()); } }
+                                            accepted(value) => { if value.is-float() { root.set-scroll-speed(value.to-float()); } self.text = round(root.scroll-speed); }
+                                            changed has-focus => { if !self.has-focus { if self.text.is-float() { root.set-scroll-speed(self.text.to-float()); } self.text = round(root.scroll-speed); } }
+                                        }
+                                        Text { text: "%"; color: root.ink; vertical-alignment: center; horizontal-stretch: 0; }
                                     }
                                 }
-                                HorizontalLayout {
-                                    spacing: 6px;
-                                    Slider {
-                                        accessible-label: "Mac scroll speed"; minimum: 1; maximum: 500; step: 1; value <=> root.scroll-speed;
-                                        changed => { scroll-speed-input.text = round(root.scroll-speed); root.scroll-speed-changed(); }
-                                    }
-                                    scroll-speed-input := LineEdit {
-                                        accessible-label: "Mac scroll speed percent"; width: 56px; input-type: InputType.number;
-                                        text: round(root.scroll-speed);
-                                        edited(value) => { if value.is-float() && value.to-float() >= 1 && value.to-float() <= 500 { root.set-scroll-speed(value.to-float()); } }
-                                        accepted(value) => { if value.is-float() { root.set-scroll-speed(value.to-float()); } self.text = round(root.scroll-speed); }
-                                        changed has-focus => { if !self.has-focus { if self.text.is-float() { root.set-scroll-speed(self.text.to-float()); } self.text = round(root.scroll-speed); } }
-                                    }
-                                    Text { text: "%"; color: root.ink; vertical-alignment: center; horizontal-stretch: 0; }
+                                CheckBox {
+                                    text: "Reverse scroll direction";
+                                    checked <=> root.reverse-scroll;
+                                    toggled => { root.save-preferences(); }
                                 }
                             }
                             // Takes the card's spare height, keeping the version and updates at the bottom.
@@ -704,13 +796,56 @@ export component App inherits Window {
                     border-radius: 8px; min-height: 60px;
                     Text { x: 12px; y: 8px; width: parent.width - 24px; height: parent.height - 16px; text: root.audit-error; color: root.ink; wrap: word-wrap; font-size: 12px; }
                 }
-                if root.error-text != "" : Rectangle {
+                if !root.immersive && root.error-text != "" : Rectangle {
                     background: root.dark-theme ? #ff453a19 : #ff3b3010;
                     border-radius: 8px; min-height: 54px;
                     HorizontalLayout {
                         padding: 12px; spacing: 8px;
                         Text { text: root.error-text; color: root.dark-theme ? #ff6961 : #b42318; wrap: word-wrap; }
                         Button { text: "Dismiss"; clicked => { root.error-text = ""; } }
+                    }
+                }
+                if !root.immersive && root.notice-title != "" : Rectangle {
+                    vertical-stretch: 0;
+                    accessible-role: groupbox; accessible-label: "Network notice";
+                    background: root.dark-theme ? #ff9f0a1a : #ff9f0a16;
+                    border-width: 1px;
+                    border-color: root.dark-theme ? #ff9f0a44 : #ff9f0a50;
+                    border-radius: 12px;
+                    HorizontalLayout {
+                        padding: 12px; spacing: 10px;
+                        VerticalLayout {
+                            alignment: start; padding-top: 2px;
+                            Image {
+                                source: @image-url("../assets/info.svg");
+                                colorize: root.dark-theme ? #ffb340 : #9a5b00;
+                                width: 16px; height: 16px; accessible-role: none;
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 2px; horizontal-stretch: 1;
+                            Text {
+                                text: root.notice-title;
+                                color: root.dark-theme ? #ffb340 : #8a4f00;
+                                font-size: 13px; font-weight: 600; wrap: word-wrap;
+                            }
+                            if root.notice-text != "" : Text {
+                                text: root.notice-text;
+                                color: root.ink;
+                                font-size: 12px; wrap: word-wrap;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Button {
+                                text: "Dismiss"; quiet: true;
+                                clicked => {
+                                    root.notice-title = "";
+                                    root.notice-text = "";
+                                    if root.connected { root.focus-canvas(); }
+                                }
+                            }
+                        }
                     }
                 }
                 canvas := Rectangle {
@@ -773,20 +908,47 @@ export component App inherits Window {
                     }
                     if root.fullscreen-controls-drawn : Rectangle {
                         x: 12px; y: 12px + root.fullscreen-controls-offset; width: 310px; height: 40px;
-                        border-radius: 10px; background: #1c1c1ee8;
+                        border-radius: 12px;
+                        background: root.dark-theme ? #1c1c1ee8 : #ffffffeb;
+                        border-width: 1px; border-color: root.dark-theme ? #ffffff22 : #c7c7ccaa;
                         HorizontalLayout {
                             padding: 10px; spacing: 10px;
-                            Text { text: root.download-rate + " in"; color: #64aaff; font-size: 12px; vertical-alignment: center; }
+                            Text { text: root.download-rate + " in"; color: root.dark-theme ? #64aaff : GlassTheme.accent; font-size: 12px; vertical-alignment: center; }
                             TrafficPlot { width: 78px; samples: root.traffic; motion: root.motion-enabled; }
-                            if root.show-fps : Text { text: root.fps-text; color: #ffffff; font-size: 12px; vertical-alignment: center; }
+                            if root.show-fps : Text { text: root.fps-text; color: GlassTheme.ink; font-size: 12px; vertical-alignment: center; }
                         }
                     }
-                    exit-fullscreen := Button {
+                    Rectangle {
                         visible: root.fullscreen-controls-drawn;
-                        enabled: root.fullscreen-controls-visible;
                         x: parent.width - self.width - 12px; y: 12px + root.fullscreen-controls-offset;
-                        width: 156px; height: 32px; text: "Exit full screen";
-                        clicked => { root.fullscreen-requested(); }
+                        width: fullscreen-actions-row.preferred-width;
+                        height: 40px;
+                        border-radius: 12px;
+                        background: root.dark-theme ? #1c1c1ee8 : #ffffffeb;
+                        border-width: 1px; border-color: root.dark-theme ? #ffffff22 : #c7c7ccaa;
+                        fullscreen-actions-row := HorizontalLayout {
+                            padding: 4px; spacing: 4px;
+                            mission-control-fs := FullscreenHudButton {
+                                enabled: root.fullscreen-controls-visible && root.connected;
+                                icon: @image-url("../assets/mission-control.svg");
+                                accessible-label: "Mission Control";
+                                clicked => {
+                                    // Hide immediately so the Mac's top Spaces bar and "+" button stay unobstructed.
+                                    root.fullscreen-controls-hidden = true;
+                                    root.mission-control();
+                                }
+                                Tooltip { text: @markdown("Mission Control (Ctrl+Alt+↑)"); }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle { width: 1px; height: 18px; background: root.dark-theme ? #ffffff24 : #0000001f; }
+                            }
+                            exit-fullscreen := FullscreenHudButton {
+                                enabled: root.fullscreen-controls-visible;
+                                text: "Exit full screen";
+                                clicked => { root.fullscreen-requested(); }
+                            }
+                        }
                     }
                     if root.fullscreen-hide-pending && root.fullscreen-hint-started-at > 0ms : FullscreenRevealHint {
                         x: (parent.width - self.width) / 2; y: 0px;

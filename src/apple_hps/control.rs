@@ -30,6 +30,7 @@ const ENCODINGS: [i32; 13] = [
     1010, 1011, 1002, 6, 16, 1104, 1100, -223, 1101, 1105, 1107, 1109, 1110,
 ];
 const PRECISE_SCROLL: u8 = 0x17;
+const MISSION_CONTROL_KEYSYM: u32 = 0x1008_fd02;
 const HEVC_MAX_PIXELS: u64 = 16_777_216;
 // One Windows wheel line in Mac points (precise) or one-pixel wheel pulses (fallback).
 const SCROLL_UNITS_PER_LINE: f64 = 12.0;
@@ -41,6 +42,20 @@ pub(super) fn accepts(name_field: &[u8], message: u8) -> bool {
     name_field.len() >= 22
         && name_field.starts_with(&[0, 0])
         && name_field[6 + usize::from(message / 8)] & (0x80 >> (message % 8)) != 0
+}
+
+/// Whether Apple's VendorKeysymEncoding (1107 / 0x453) payload advertises a vendor keysym.
+pub(super) fn advertises_vendor_keysym(data: &[u8], wanted: u32) -> bool {
+    if data.len() < 4 || u16::from_be_bytes([data[0], data[1]]) != 1 {
+        return false;
+    }
+    let count = usize::from(u16::from_be_bytes([data[2], data[3]]));
+    data.get(4..4 + count.saturating_mul(4))
+        .is_some_and(|table| {
+            table
+                .chunks_exact(4)
+                .any(|entry| u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]) == wanted)
+        })
 }
 
 /// Apple's precise scroll-wheel event (type 0x17, version 1, kind 11).
@@ -226,6 +241,7 @@ pub(super) struct Channel {
     file_remaining: usize,
     scroller: Scroller,
     precise_scroll: bool,
+    mission_control_keysym: bool,
     buttons: u8,
 }
 
@@ -338,6 +354,7 @@ impl Channel {
                 Scroller::pulses(SCROLL_UNITS_PER_LINE)
             },
             precise_scroll,
+            mission_control_keysym: false,
             buttons: 0,
         }
     }
@@ -515,6 +532,22 @@ impl Channel {
             self.files.pointer(buttons);
             return self.pointer(x, y, buttons, backing);
         }
+        if matches!(command, Command::MissionControl) {
+            if let Some(end) = self.scroller.interrupt() {
+                self.send_scroll(end, backing)?;
+            }
+            if self.mission_control_keysym {
+                let data = self.cipher.vendor_keysym(MISSION_CONTROL_KEYSYM);
+                return self.send(&data);
+            }
+            // Apple's record layer carries one RFB message per encrypted record.
+            for (keysym, down) in crate::input::MISSION_CONTROL_KEYS {
+                let mut data = Zeroizing::new(Vec::new());
+                Command::Key { keysym, down }.write(&mut *data)?;
+                self.send(&data)?;
+            }
+            return Ok(());
+        }
         let mut data = Zeroizing::new(Vec::new());
         command.write(&mut *data)?;
         self.send(&data)
@@ -666,6 +699,10 @@ impl Channel {
                                 )?;
                                 self.resize_fallback(backing);
                                 notices.push(Notice::Layout { scaled, backing });
+                            } else if encoding == 1107 {
+                                if advertises_vendor_keysym(&data, MISSION_CONTROL_KEYSYM) {
+                                    self.mission_control_keysym = true;
+                                }
                             } else if let Some(size) = offers::canvas(&data)? {
                                 notices.push(Notice::Canvas(size));
                             }
@@ -819,5 +856,98 @@ mod tests {
             .unwrap();
         assert_eq!(channel.fallback.frame.size, Extent::new(80, 60).unwrap());
         assert_eq!(notices.len(), 2);
+    }
+
+    #[test]
+    fn mission_control_uses_advertised_vendor_keysym_and_falls_back_to_control_up_records() {
+        use aes::cipher::BlockDecrypt;
+
+        assert!(!advertises_vendor_keysym(&[], MISSION_CONTROL_KEYSYM));
+        assert!(!advertises_vendor_keysym(
+            &[0, 2, 0, 1, 0x10, 0x08, 0xfd, 0x02],
+            MISSION_CONTROL_KEYSYM
+        ));
+        assert!(!advertises_vendor_keysym(
+            &[0, 1, 0, 2, 0x10, 0x08, 0xfd, 0x02],
+            MISSION_CONTROL_KEYSYM
+        ));
+
+        let mut rekey = [0u8; 36];
+        rekey[3] = 1;
+        rekey[4..20].fill(21);
+        rekey[20..36].fill(31);
+        let aes = aes::Aes128::new((&[0; 16]).into());
+        for block in rekey[4..].as_chunks_mut::<16>().0 {
+            aes.encrypt_block(block.into());
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client_stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut peer_cipher = Records::new(&[0; 16], &rekey).unwrap();
+        let mut channel = Channel::new(
+            Metered {
+                inner: client_stream,
+                counters: crate::telemetry::Counters::new(),
+            },
+            Records::new(&[0; 16], &rekey).unwrap(),
+            Extent::new(64, 48).unwrap(),
+            file_transfer::Capabilities::default(),
+            false,
+        );
+        let backing = Extent::new(64, 48).unwrap();
+        let read_next = |stream: &mut TcpStream, cipher: &mut Records| {
+            let mut length = [0; 2];
+            stream.read_exact(&mut length).unwrap();
+            let mut ciphertext = vec![0; usize::from(u16::from_be_bytes(length))];
+            stream.read_exact(&mut ciphertext).unwrap();
+            cipher.decrypt(&ciphertext).unwrap().to_vec()
+        };
+
+        // Before VendorKeysymEncoding (1107), fallback sends four individual RFB KeyEvent records.
+        channel
+            .input(Command::MissionControl, backing, backing)
+            .unwrap();
+        let mut fallback = Vec::new();
+        for _ in 0..4 {
+            fallback.push(read_next(&mut peer, &mut peer_cipher));
+        }
+        assert_eq!(
+            fallback,
+            vec![
+                vec![4, 1, 0, 0, 0, 0, 0xff, 0xe3],
+                vec![4, 1, 0, 0, 0, 0, 0xff, 0x52],
+                vec![4, 0, 0, 0, 0, 0, 0xff, 0x52],
+                vec![4, 0, 0, 0, 0, 0, 0xff, 0xe3],
+            ]
+        );
+
+        // Once 1107 advertises 0x1008fd02, Mission Control uses Apple's 0x10 vendor keysym event.
+        let mut vendor = Vec::new();
+        vendor.extend_from_slice(&20_u16.to_be_bytes());
+        vendor.extend_from_slice(&1_u16.to_be_bytes());
+        vendor.extend_from_slice(&4_u16.to_be_bytes());
+        for keysym in [0x1008_fd00_u32, 0x1008_fd01, 0x1008_fd02, 0x1008_fd03] {
+            vendor.extend_from_slice(&keysym.to_be_bytes());
+        }
+        let mut notices = Vec::new();
+        channel
+            .message(&update(&[([0; 4], 1107, &vendor)]), &mut notices)
+            .unwrap();
+        channel
+            .input(Command::MissionControl, backing, backing)
+            .unwrap();
+        let message = read_next(&mut peer, &mut peer_cipher);
+        assert_eq!(message.len(), 18);
+        assert_eq!(&message[..2], &[0x10, 0]);
+        let mut block: [u8; 16] = message[2..].try_into().unwrap();
+        aes::Aes128::new((&[21; 16]).into()).decrypt_block((&mut block).into());
+        assert_eq!(block[0], 0xff);
+        assert_eq!(block[1], 1);
+        assert_eq!(
+            u32::from_be_bytes([block[2], block[3], block[4], block[5]]),
+            MISSION_CONTROL_KEYSYM
+        );
     }
 }

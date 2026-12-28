@@ -89,7 +89,13 @@ pub(super) fn run(
                 if control.cancelled.load(Ordering::Acquire) {
                     return Err(Error::Cancelled);
                 }
-                if let Some(frame) = client.poll()? {
+                let frame = client.poll()?;
+                if let Some((title, detail)) = client.take_notice() {
+                    events
+                        .send((request.generation, Event::Notice { title, detail }))
+                        .map_err(|_| Error::Protocol("Connection window closed".into()))?;
+                }
+                if let Some(frame) = frame {
                     return Ok((client, frame));
                 }
                 thread::sleep(Duration::from_millis(2));
@@ -144,6 +150,11 @@ pub(super) fn run(
                 Err(error) => return Err(error),
             },
         };
+        if let Some((title, detail)) = client.take_notice() {
+            events
+                .send((request.generation, Event::Notice { title, detail }))
+                .map_err(|_| Error::Protocol("Connection window closed".into()))?;
+        }
         if let Some(content) = client.take_clipboard() {
             let mut pending = control
                 .clipboard_text

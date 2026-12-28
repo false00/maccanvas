@@ -12,6 +12,9 @@ const MAX_PACKETS: usize = 16_384;
 const MAX_GROUPS: usize = 64;
 const MAX_WINDOW_BYTES: usize = 8 * MAX_UNIT;
 const MAX_WINDOW_PACKETS: usize = 8 * MAX_PACKETS;
+const MAX_NACK_SEQS: usize = 256;
+const MAX_NACK_FCIS: usize = 64;
+const REPAIR_WAIT: Duration = Duration::from_millis(150);
 
 fn failed(message: &str) -> Error {
     Error::Protocol(format!("HEVC RTP: {message}"))
@@ -190,7 +193,7 @@ impl Assembler {
                 .end
                 .unwrap_or_else(|| *group.packets.last_key_value().expect("nonempty group").0);
             previous = Some(end);
-            if now.duration_since(group.created) < Duration::from_millis(8)
+            if now.duration_since(group.created) < Duration::from_millis(5)
                 || end.saturating_sub(start) > MAX_PACKETS as u64
             {
                 continue;
@@ -198,7 +201,7 @@ impl Assembler {
             for index in start..=end {
                 if !group.packets.contains_key(&index) {
                     missing.push(index as u16);
-                    if missing.len() >= 32 {
+                    if missing.len() >= MAX_NACK_SEQS {
                         return missing;
                     }
                 }
@@ -238,7 +241,7 @@ impl Assembler {
             if complete && (previous.is_some() || elapsed >= Duration::from_millis(4)) {
                 ready.push((timestamp, true, group.end));
                 previous = group.end;
-            } else if elapsed > Duration::from_millis(150) {
+            } else if elapsed > REPAIR_WAIT {
                 previous = group
                     .end
                     .or_else(|| {
@@ -425,13 +428,156 @@ fn depacketize<'a>(packets: impl Iterator<Item = &'a [u8]>, donl: bool) -> Resul
     Ok(nalus)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReceptionReport {
+    pub ssrc: u32,
+    pub fraction_lost: u8,
+    pub cumulative_lost: u32,
+    pub highest: u32,
+    pub lsr: u32,
+    pub dlsr: u32,
+}
+
+#[derive(Default)]
+pub(super) struct ReceptionTracker {
+    base: Option<u64>,
+    highest: u64,
+    received: u64,
+    last_expected: u64,
+    last_received: u64,
+    server_sr: BTreeMap<u32, (u32, Instant)>,
+}
+
+impl ReceptionTracker {
+    pub fn reset_stream(&mut self) {
+        self.base = None;
+        self.highest = 0;
+        self.received = 0;
+        self.last_expected = 0;
+        self.last_received = 0;
+    }
+
+    pub fn record_packet(&mut self, index: u64) {
+        match self.base {
+            None => {
+                self.base = Some(index);
+                self.highest = index;
+            }
+            Some(base) => {
+                if index < base {
+                    self.base = Some(index);
+                }
+                self.highest = self.highest.max(index);
+            }
+        }
+        self.received = self.received.saturating_add(1);
+    }
+
+    pub fn record_sr(&mut self, ssrc: u32, ntp_mid32: u32, now: Instant) {
+        if self.server_sr.len() >= 16 && !self.server_sr.contains_key(&ssrc) {
+            self.server_sr.clear();
+        }
+        self.server_sr.insert(ssrc, (ntp_mid32, now));
+    }
+
+    /// Builds a Receiver Report block and advances the interval baseline for periodic RRs.
+    pub fn snapshot(&mut self, ssrc: u32, now: Instant) -> ReceptionReport {
+        let report = self.build(ssrc, now);
+        if let Some(base) = self.base {
+            self.last_expected = self.highest.saturating_sub(base).saturating_add(1);
+            self.last_received = self.received;
+        }
+        report
+    }
+
+    /// Builds a Receiver Report block without advancing the periodic RR interval baseline.
+    pub fn peek(&self, ssrc: u32, now: Instant) -> ReceptionReport {
+        self.build(ssrc, now)
+    }
+
+    fn build(&self, ssrc: u32, now: Instant) -> ReceptionReport {
+        let expected = self.base.map_or(0, |base| {
+            self.highest.saturating_sub(base).saturating_add(1)
+        });
+        let cumulative_lost = expected.saturating_sub(self.received).min(0x7f_ffff) as u32;
+        let expected_interval = expected.saturating_sub(self.last_expected);
+        let received_interval = self.received.saturating_sub(self.last_received);
+        let lost_interval = expected_interval.saturating_sub(received_interval);
+        let fraction_lost = lost_interval
+            .saturating_mul(256)
+            .checked_div(expected_interval)
+            .map_or(0, |value| value.min(255) as u8);
+        let (lsr, dlsr) = self.server_sr.get(&ssrc).map_or((0, 0), |&(mid, arrived)| {
+            let delay = (now.saturating_duration_since(arrived).as_secs_f64() * 65_536.0)
+                .min(f64::from(u32::MAX)) as u32;
+            (mid, delay)
+        });
+        ReceptionReport {
+            ssrc,
+            fraction_lost,
+            cumulative_lost,
+            highest: self.highest as u32,
+            lsr,
+            dlsr,
+        }
+    }
+}
+
+/// Extracts `(ssrc, ntp_mid32)` pairs from any Sender Reports (PT=200) in a compound RTCP packet.
+pub(super) fn parse_sender_reports(compound: &[u8]) -> Vec<(u32, u32)> {
+    let mut reports = Vec::new();
+    let mut offset = 0;
+    while offset + 4 <= compound.len() {
+        let kind = compound[offset + 1];
+        let words = usize::from(u16::from_be_bytes([
+            compound[offset + 2],
+            compound[offset + 3],
+        ]));
+        let length = (words + 1) * 4;
+        if offset + length > compound.len() {
+            break;
+        }
+        if kind == 200 && length >= 28 {
+            let ssrc = u32::from_be_bytes(
+                compound[offset + 4..offset + 8]
+                    .try_into()
+                    .expect("checked SR header"),
+            );
+            let ntp_mid32 = u32::from_be_bytes(
+                compound[offset + 10..offset + 14]
+                    .try_into()
+                    .expect("checked SR NTP timestamp"),
+            );
+            reports.push((ssrc, ntp_mid32));
+        }
+        offset += length;
+    }
+    reports
+}
+
 pub(super) fn fir(ssrc: u32) -> Vec<u8> {
     let mut out = vec![0x80, 192, 0, 1];
     out.extend_from_slice(&ssrc.to_be_bytes());
     out
 }
 
-pub(super) fn report(own: u32, target: Option<(u32, u64)>) -> Vec<u8> {
+pub(super) fn pli(own: u32, target: u32) -> Vec<u8> {
+    let mut out = vec![0x81, 206, 0, 2];
+    out.extend_from_slice(&own.to_be_bytes());
+    out.extend_from_slice(&target.to_be_bytes());
+    out
+}
+
+pub(super) fn avpf_fir(own: u32, target: u32, sequence: u8) -> Vec<u8> {
+    let mut out = vec![0x84, 206, 0, 4];
+    out.extend_from_slice(&own.to_be_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&target.to_be_bytes());
+    out.extend_from_slice(&[sequence, 0, 0, 0]);
+    out
+}
+
+pub(super) fn report(own: u32, target: Option<ReceptionReport>) -> Vec<u8> {
     let mut out = vec![
         if target.is_some() { 0x81 } else { 0x80 },
         201,
@@ -439,22 +585,43 @@ pub(super) fn report(own: u32, target: Option<(u32, u64)>) -> Vec<u8> {
         if target.is_some() { 7 } else { 1 },
     ];
     out.extend_from_slice(&own.to_be_bytes());
-    if let Some((ssrc, highest)) = target {
-        out.extend_from_slice(&ssrc.to_be_bytes());
-        out.extend_from_slice(&[0; 4]);
-        out.extend_from_slice(&(highest as u32).to_be_bytes());
-        out.extend_from_slice(&[0; 12]);
+    if let Some(target) = target {
+        out.extend_from_slice(&target.ssrc.to_be_bytes());
+        let loss = (u32::from(target.fraction_lost) << 24) | (target.cumulative_lost & 0x00ff_ffff);
+        out.extend_from_slice(&loss.to_be_bytes());
+        out.extend_from_slice(&target.highest.to_be_bytes());
+        out.extend_from_slice(&0_u32.to_be_bytes());
+        out.extend_from_slice(&target.lsr.to_be_bytes());
+        out.extend_from_slice(&target.dlsr.to_be_bytes());
     }
     out
 }
 
+/// Generic NACK (RFC 4585 §6.2.1), packing up to 17 consecutive lost packets per 4-byte FCI.
 pub(super) fn nack(own: u32, target: u32, missing: &[u16]) -> Vec<u8> {
     let mut out = vec![0x81, 205, 0, 0];
     out.extend_from_slice(&own.to_be_bytes());
     out.extend_from_slice(&target.to_be_bytes());
-    for sequence in missing.iter().take(32) {
-        out.extend_from_slice(&sequence.to_be_bytes());
-        out.extend_from_slice(&[0, 0]);
+    let mut fcis = 0;
+    let mut index = 0;
+    while index < missing.len() && fcis < MAX_NACK_FCIS {
+        let pid = missing[index];
+        let mut blp = 0u16;
+        index += 1;
+        while index < missing.len() {
+            let diff = missing[index].wrapping_sub(pid);
+            if (1..=16).contains(&diff) {
+                blp |= 1_u16 << (diff - 1);
+                index += 1;
+            } else if diff == 0 {
+                index += 1;
+            } else {
+                break;
+            }
+        }
+        out.extend_from_slice(&pid.to_be_bytes());
+        out.extend_from_slice(&blp.to_be_bytes());
+        fcis += 1;
     }
     let words = out.len() / 4 - 1;
     out[2..4].copy_from_slice(&(words as u16).to_be_bytes());
@@ -777,5 +944,77 @@ mod tests {
             aggregation(&aggregate, 2).unwrap(),
             vec![vec![64, 1, 42], vec![66, 1, 43]]
         );
+    }
+
+    #[test]
+    fn nack_packs_consecutive_losses_with_rfc4585_blp_and_wraparound() {
+        let lost: Vec<u16> = (0..77u16)
+            .map(|offset| 65_520u16.wrapping_add(offset))
+            .collect();
+        let packet = nack(0x1122_3344, 0x5566_7788, &lost);
+        assert_eq!(packet[0], 0x81);
+        assert_eq!(packet[1], 205);
+        assert_eq!(packet.len(), 12 + 5 * 4);
+        assert_eq!(u16::from_be_bytes([packet[2], packet[3]]), 7);
+
+        let mut decoded = Vec::new();
+        for fci in packet[12..].chunks_exact(4) {
+            let pid = u16::from_be_bytes([fci[0], fci[1]]);
+            let blp = u16::from_be_bytes([fci[2], fci[3]]);
+            decoded.push(pid);
+            for bit in 0..16u16 {
+                if blp & (1 << bit) != 0 {
+                    decoded.push(pid.wrapping_add(bit + 1));
+                }
+            }
+        }
+        assert_eq!(decoded, lost);
+    }
+
+    #[test]
+    fn reception_tracker_reports_real_loss_and_server_sr_timing() {
+        let start = Instant::now();
+        let mut tracker = ReceptionTracker::default();
+        for index in 100..200u64 {
+            if index < 175 {
+                tracker.record_packet(index);
+            }
+        }
+        tracker.record_packet(200);
+        let mut sr = vec![0x80, 200, 0, 6];
+        sr.extend_from_slice(&0x0102_0304u32.to_be_bytes());
+        sr.extend_from_slice(&0x1122_3344u32.to_be_bytes());
+        sr.extend_from_slice(&0x5566_7788u32.to_be_bytes());
+        sr.extend_from_slice(&[0; 12]);
+        let parsed = parse_sender_reports(&sr);
+        assert_eq!(parsed, vec![(0x0102_0304, 0x3344_5566)]);
+        tracker.record_sr(parsed[0].0, parsed[0].1, start);
+
+        let rr = tracker.snapshot(0x0102_0304, start + Duration::from_millis(500));
+        assert_eq!(rr.cumulative_lost, 25);
+        assert_eq!(rr.fraction_lost, 63);
+        assert_eq!(rr.highest, 200);
+        assert_eq!(rr.lsr, 0x3344_5566);
+        assert_eq!(rr.dlsr, 32_768);
+
+        let wire = report(9, Some(rr));
+        assert_eq!(wire.len(), 32);
+        assert_eq!(wire[12], 63);
+        assert_eq!(u32::from_be_bytes([0, wire[13], wire[14], wire[15]]), 25);
+        assert_eq!(
+            u32::from_be_bytes([wire[24], wire[25], wire[26], wire[27]]),
+            0x3344_5566
+        );
+        assert_eq!(
+            u32::from_be_bytes([wire[28], wire[29], wire[30], wire[31]]),
+            32_768
+        );
+
+        for index in 201..=210u64 {
+            tracker.record_packet(index);
+        }
+        let next = tracker.snapshot(0x0102_0304, start + Duration::from_secs(1));
+        assert_eq!(next.fraction_lost, 0);
+        assert_eq!(next.cumulative_lost, 25);
     }
 }

@@ -13,12 +13,13 @@ installing a Mac-side agent or paying for a subscription.
 [![Windows checks](https://github.com/false00/maccanvas/actions/workflows/ci.yml/badge.svg)](https://github.com/false00/maccanvas/actions/workflows/ci.yml)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/connections-dark.png">
-  <img alt="MacCanvas showing saved Macs and the connection workspace" src="docs/images/connections-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/demo-dark.gif">
+  <img alt="MacCanvas controlling a remote Mac desktop, toggling reverse scroll direction, collapsing the sidebar, and opening Mission Control" src="docs/images/demo-light.gif">
 </picture>
 
-*Example connection workspace using demonstration machines. MacCanvas follows
-your Windows light or dark theme.*
+*Live High Performance session from Windows to a Mac mini — toggling reverse
+scroll direction, collapsing the sidebar, and opening Mission Control.
+MacCanvas follows your Windows light or dark theme.*
 
 ## Why MacCanvas?
 
@@ -76,6 +77,13 @@ Every saved-login use requires Windows Hello; manual login remains available.
 The home screen offers your last Mac on later launches. Add another from
 **New** in the **Your Macs** sidebar.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/connections-dark.png">
+  <img alt="MacCanvas showing saved Macs and the connection workspace" src="docs/images/connections-light.png">
+</picture>
+
+*Example connection workspace using demonstration machines.*
+
 **Use a VPN for internet access. Never expose port 5900 publicly.** Standard
 VNC screen and input traffic is not encrypted, even with Mac account login.
 
@@ -104,9 +112,11 @@ video streaming from the Mac.
 
 ### Full screen
 
-The exit button and traffic/FPS overlay hide after three seconds. A ripple at
-the top center hints where to find them: pause the pointer there to reveal the
-controls. They do not block clicks to the Mac.
+The top-right **Mission Control** and **Exit full screen** controls and the
+traffic/FPS overlay hide after three seconds. A ripple at the top center hints
+where to find them: pause the pointer there to reveal the controls. They do not
+block clicks to the Mac, and opening Mission Control hides the overlay right
+away so the Mac's top Spaces bar stays clear.
 
 For multiple monitors, **Keep the pointer on the Mac screen in full screen**
 keeps the cursor at the Mac's edges while MacCanvas is in front. It releases
@@ -119,10 +129,18 @@ shortcuts. **Keep Windows word shortcuts** preserves Ctrl+Left/Right and
 Ctrl+Backspace/Delete for word movement and deletion. Its info button explains
 the shortcuts and what happens when the option is off.
 
+Use the **Mission Control** button in the toolbar (or full-screen overlay), or
+press **Ctrl+Alt+Up**, to open Mission Control on the remote Mac without a
+trackpad. High Performance sessions use Apple's native Mission Control command
+when the Mac advertises it; standard VNC sends macOS's default `Control+Up`
+shortcut.
+
 Scrolling follows Windows mouse settings. Adjust **Mac scroll speed** in the
-sidebar from 1% to 500%; 100% matches Windows and **Reset** restores it.
-High Performance mode uses smooth wheel/trackpad gestures when the Mac supports
-them; standard VNC uses paced wheel steps.
+sidebar from 1% to 500%; 100% matches Windows and **Reset** restores it. Enable
+**Reverse scroll direction** directly underneath to flip scroll direction in
+MacCanvas without changing Windows or macOS settings. High Performance mode
+uses smooth wheel/trackpad gestures when the Mac supports them; standard VNC
+uses paced wheel steps.
 
 ### Clipboard and files
 
